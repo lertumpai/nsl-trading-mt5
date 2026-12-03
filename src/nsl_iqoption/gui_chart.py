@@ -27,6 +27,8 @@ class PriceChart(QWidget):
         self.hover_index: int | None = None
         self.expiration: int | None = None
         self.cutoff: int | None = None
+        self.replay_markers: dict[int, str] = {}
+        self.replay_focus: int | None = None
         self._plot = QRectF()
         self._shown = ()
         self._drag_x: float | None = None
@@ -38,6 +40,8 @@ class PriceChart(QWidget):
         self.offset = 0
         self.hover_index = None
         self.expiration = self.cutoff = None
+        self.replay_markers.clear()
+        self.replay_focus = None
         self.update()
 
     def set_series(self, series: CandleSeries) -> None:
@@ -63,6 +67,21 @@ class PriceChart(QWidget):
         self.offset = 0
         self.visible_count = 80
         self.hover_index = None
+        self.replay_focus = None
+        self.update()
+
+    def focus_replay_time(self, at: int) -> None:
+        if not self.series:
+            return
+        candles = self.series.candles
+        index = next((index for index, candle in enumerate(candles) if candle.end == at), None)
+        if index is None:
+            return
+        self.offset = max(
+            0,
+            min(len(candles) - self.visible_count, len(candles) - index - self.visible_count // 2),
+        )
+        self.replay_focus = at
         self.update()
 
     def wheelEvent(self, event) -> None:
@@ -212,6 +231,24 @@ class PriceChart(QWidget):
                     painter.drawText(
                         QRectF(min(xx + 3, plot.right() - 65), plot.top() + label_y, 70, 16), text
                     )
+        for index, candle in enumerate(shown):
+            if candle.end == self.replay_focus:
+                xx = x(index)
+                painter.setPen(QPen(QColor("#e6c37a"), 1, Qt.PenStyle.DashLine))
+                painter.drawLine(QPointF(xx, plot.top()), QPointF(xx, plot.bottom()))
+            action = self.replay_markers.get(candle.end)
+            if action:
+                color = {
+                    "CALL": "#74ddae",
+                    "PUT": "#f69b8f",
+                    "Win": "#a7d5f2",
+                    "Loss": "#efa5bf",
+                    "Draw": "#e6c37a",
+                }[action]
+                yy = y(float(candle.high)) - 6
+                painter.setPen(QColor(color))
+                painter.setBrush(QColor(color))
+                painter.drawEllipse(QPointF(x(index), yy), 3.5, 3.5)
         selected = (
             shown[self.hover_index]
             if self.hover_index is not None and self.hover_index < len(shown)

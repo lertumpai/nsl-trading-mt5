@@ -29,7 +29,6 @@ from PySide6.QtWidgets import (
 
 from .errors import BrokerError
 from .gui_chart import PriceChart
-from .gui_observe import DecisionLog
 from .gui_plans import PlansPage
 from .gui_state import DesktopSnapshot, expiration_choices, ticket_input
 from .gui_watchlist import WatchlistPanel
@@ -112,8 +111,11 @@ class TradingWindow(QMainWindow):
         self.navigation = {}
         nav_group = QButtonGroup(self)
         for index, title in (
-            (DASHBOARD_PAGE, "Dashboard"), (0, "Markets"), (PLANS_PAGE, "Plans"),
-            (1, "Orders"), (2, "Account"),
+            (DASHBOARD_PAGE, "Dashboard"),
+            (0, "Markets"),
+            (PLANS_PAGE, "Plans"),
+            (1, "Orders"),
+            (2, "Account"),
         ):
             nav = button(title)
             nav.setObjectName("nav")
@@ -124,7 +126,7 @@ class TradingWindow(QMainWindow):
             self.navigation[index] = nav
         self.navigation[0].setChecked(True)
         side.addStretch()
-        side.addWidget(label("Manual trading", "sideNote"))
+        side.addWidget(label("Practice Auto", "sideNote"))
         side.addWidget(label("Binary + turbo", "brandCaption"))
         outer.addWidget(sidebar)
         content = QWidget()
@@ -141,8 +143,14 @@ class TradingWindow(QMainWindow):
         header.addLayout(titles)
         header.addStretch()
         self.connection_badge = label("●  Disconnected")
+        self.auto_status = label("")
+        self.stop_auto = button("Stop Auto")
+        self.stop_auto.clicked.connect(lambda: self.worker.request("practice_stop"))
+        self.stop_auto.hide()
         self.connect_button = button("Connect account", primary=True)
         self.connect_button.clicked.connect(lambda: self._navigate(2))
+        header.addWidget(self.auto_status)
+        header.addWidget(self.stop_auto)
         header.addWidget(self.connection_badge)
         header.addSpacing(8)
         header.addWidget(self.connect_button)
@@ -158,7 +166,7 @@ class TradingWindow(QMainWindow):
         self.pages.addWidget(self._account_page())
         self.pages.addWidget(self._dashboard_page())
         self.plans_page = PlansPage(self.worker)
-        self.plans_page.observe.started.connect(self._show_decisions)
+        self.plans_page.practice.orders_requested.connect(self._show_practice_order)
         self.pages.addWidget(self.plans_page)
         body.addWidget(self.pages, 1)
         footer = QHBoxLayout()
@@ -354,20 +362,32 @@ class TradingWindow(QMainWindow):
         self._dashboard_layout = QVBoxLayout(page)
         self._dashboard_layout.setContentsMargins(0, 0, 0, 0)
         self._dashboard_layout.setSpacing(12)
+        auto_actions = QHBoxLayout()
+        practice_controls = button("Practice Auto controls")
+        practice_controls.clicked.connect(self._show_practice)
+        auto_actions.addWidget(practice_controls)
+        auto_actions.addStretch()
+        self._dashboard_layout.addLayout(auto_actions)
         self.watchlist = WatchlistPanel()
         self.watchlist.browse_button.clicked.connect(lambda: self._navigate(0))
         self.watchlist.remove_button.clicked.connect(lambda: self._change_watch(add=False))
         self.watchlist.selection_changed.connect(self._select_watch)
         self._dashboard_layout.addWidget(self.watchlist)
         self.dashboard_tabs.addTab(scroll, "Watchlist")
-        self.decisions = DecisionLog(self.worker)
-        self.dashboard_tabs.addTab(self.decisions, "Decision Log")
         self.dashboard_tabs.currentChanged.connect(self._sync_chart)
         return self.dashboard_tabs
 
-    def _show_decisions(self) -> None:
-        self._navigate(DASHBOARD_PAGE)
-        self.dashboard_tabs.setCurrentWidget(self.decisions)
+    def _show_practice_order(self, signal_id: str) -> None:
+        self.plans_page.run_dialog.hide()
+        self._navigate(1)
+        for row, order in enumerate(self.snapshot.orders):
+            if order.auto is not None and order.auto.signal_id == signal_id:
+                self.order_table.selectRow(row)
+                break
+
+    def _show_practice(self) -> None:
+        self._navigate(PLANS_PAGE)
+        self.plans_page.open_run()
 
     def _change_watch(self, *, add: bool) -> None:
         item = self._selected_symbol() if add else self.watchlist.selected()
@@ -558,7 +578,7 @@ class TradingWindow(QMainWindow):
         )
         content.addWidget(self.orders_hint)
         self.order_table = table(
-            ["MARKET", "SIDE", "ACCOUNT", "STAKE", "EXPIRATION", "STATUS", "NET P/L"]
+            ["MARKET", "SIDE", "ACCOUNT", "STAKE", "EXPIRATION", "STATUS", "NET P/L", "SOURCE"]
         )
         self.order_table.itemSelectionChanged.connect(self._order_selected)
         content.addWidget(self.order_table, 1)
@@ -660,7 +680,7 @@ class TradingWindow(QMainWindow):
             ("Orders", "Broker status and recorded outcomes."),
             ("Account", "Manage your IQ Option connection."),
             ("Dashboard", "Follow watched markets and inspect their price history."),
-            ("Plans", "Set strategy rules and test them against local recordings."),
+            ("Plans", "Choose plans to run or test a strategy on a candlestick chart."),
         )
         self.heading.setText(titles[page][0])
         self.subtitle.setText(titles[page][1])
@@ -710,6 +730,18 @@ class TradingWindow(QMainWindow):
     def _on_snapshot(self, snapshot: DesktopSnapshot) -> None:
         previous_identifier = self.snapshot.saved_identifier
         self.snapshot = snapshot
+        self.plans_page.set_snapshot(snapshot)
+        auto = snapshot.practice
+        self.stop_auto.setVisible(
+            auto.running or (auto.status == "Paused" and bool(auto.remaining_seconds))
+        )
+        self.auto_status.setText(
+            f"Practice Auto · {auto.unknown} UNKNOWN"
+            if auto.unknown
+            else f"Practice Auto · {auto.status}"
+            if auto.round_id
+            else ""
+        )
         if snapshot.saved_identifier != previous_identifier:
             if snapshot.saved_identifier and not self.identifier.text():
                 self.identifier.setText(snapshot.saved_identifier)
@@ -1103,6 +1135,7 @@ class TradingWindow(QMainWindow):
                     f"{order.net_profit:+} {order.currency}"
                     if order.net_profit is not None
                     else "—",
+                    "Practice Auto" if order.auto else "Manual",
                 )
                 for column, value in enumerate(values):
                     item = QTableWidgetItem(value)
@@ -1129,10 +1162,35 @@ class TradingWindow(QMainWindow):
     def _order_selected(self) -> None:
         order = self._selected_order()
         if order:
+            auto = order.auto
+            evidence = ""
+            if auto:
+                times = (
+                    ("Candle receipt", auto.received_at),
+                    ("Decision", auto.decided_at),
+                    ("Send", order.sent_at),
+                    ("Cutoff", auto.cutoff_at),
+                    ("Ack", order.acknowledged_at),
+                    ("Settlement", order.settled_at),
+                )
+                timing = " · ".join(
+                    f"{name} {local_time(at, date=True)}" for name, at in times if at is not None
+                )
+                previous_evidence = (
+                    f" · Replay {auto.replay_id} · Observe {auto.observe_id}"
+                    if auto.replay_id
+                    else ""
+                )
+                evidence = (
+                    f"\nPractice Auto · Round {auto.round_id} · Signal {auto.signal_id}"
+                    f"\nPlan {auto.plan_id} v{auto.plan_version}{previous_evidence}"
+                    f"\n{timing}"
+                )
             self.order_detail.setPlainText(
                 f"Local ID: {order.local_id}\nBroker ID: {order.broker_id or 'Unknown'}\nAccount: {order.mode.upper()} · balance {order.balance_id} · {order.currency}\nStatus: {order.state}"
                 + (f" · {order.error_code}" if order.error_code else "")
                 + f"\nGross return: {order.gross_return if order.gross_return is not None else 'Unknown'} · Net profit: {order.net_profit if order.net_profit is not None else 'Unknown'} {order.currency}"
+                + evidence
             )
         else:
             self.order_detail.clear()
@@ -1174,7 +1232,11 @@ class TradingWindow(QMainWindow):
             widget.setEnabled(ready and not connected)
         self.remember_login.setEnabled(ready and not connected)
         self.forget_login.setEnabled(
-            ready and (self.snapshot.saved_identifier is not None or self.snapshot.keychain_warning is not None)
+            ready
+            and (
+                self.snapshot.saved_identifier is not None
+                or self.snapshot.keychain_warning is not None
+            )
         )
         self.logout_button.setEnabled(ready and self.snapshot.user_id is not None)
         self.refresh_markets.setEnabled(ready and connected)
@@ -1209,7 +1271,10 @@ class TradingWindow(QMainWindow):
                 ready
                 and connected
                 and order
-                and order.state in (OrderState.UNKNOWN, OrderState.ACCEPTED)
+                and (
+                    order.state in (OrderState.UNKNOWN, OrderState.ACCEPTED)
+                    or (order.state is OrderState.SETTLED and order.net_profit is None)
+                )
             )
         )
         self.review_saved_button.setEnabled(
@@ -1220,7 +1285,7 @@ class TradingWindow(QMainWindow):
 
     @Slot(str, object, object)
     def _completed(self, operation: str, value: object, error: object) -> None:
-        if operation.startswith(("plans_", "observe_")):
+        if operation.startswith(("plans_", "observe_", "practice_")):
             return
         self._busy = False
         self.activity.setText("Ready.")

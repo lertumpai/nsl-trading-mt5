@@ -9,13 +9,14 @@ from pathlib import Path
 from tempfile import TemporaryDirectory
 from types import SimpleNamespace
 from unittest.mock import patch
+from uuid import uuid4
 
 os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
 
 try:
-    from PySide6.QtCore import QObject, QTimer, Signal
+    from PySide6.QtCore import QItemSelectionModel, QObject, QTimer, Signal
     from PySide6.QtTest import QTest
-    from PySide6.QtWidgets import QApplication, QLineEdit, QMessageBox
+    from PySide6.QtWidgets import QApplication, QFileDialog, QLineEdit, QMessageBox
 
     from nsl_iqoption.desktop import DASHBOARD_PAGE, PLANS_PAGE, TradingWindow
     from nsl_iqoption.gui_widgets import ReviewDialog
@@ -30,6 +31,7 @@ from support import FIXTURE
 from nsl_iqoption.credentials import CredentialStoreError, SavedLogin
 from nsl_iqoption.errors import BrokerError
 from nsl_iqoption.gui_state import DesktopSnapshot
+from nsl_iqoption.journal import OrderJournal
 from nsl_iqoption.market_data import PriceStatus, RecordedCandleSource
 from nsl_iqoption.models import (
     AuthChallenge,
@@ -44,7 +46,6 @@ from nsl_iqoption.models import (
     SessionState,
     SymbolCatalog,
 )
-from nsl_iqoption.observe import ObserveCriteria
 from nsl_iqoption.protocol import expiration_for, parse_symbols
 from nsl_iqoption.replay_data import ReplayDataset
 
@@ -623,6 +624,95 @@ class ObserveFixtureClient(WatchFixtureClient):
         return CandleSeries(active_id, timeframe, closed[-count:], capture)
 
 
+class PracticeFixtureClient(ObserveFixtureClient):
+    def __init__(self, database):
+        super().__init__()
+        self.journal = OrderJournal(database)
+        self.catalog = replace(
+            self.catalog,
+            symbols=tuple(
+                replace(s, payout_percent=Decimal(85)) if s.symbol == "GBPUSD" else s
+                for s in self.catalog.symbols
+            ),
+        )
+
+    def list_orders(self):
+        self.check_thread()
+        return self.journal.list(self.user_id) if self.user_id else []
+
+    async def practice_history(self, balance_id, product):
+        self.check_thread()
+        return tuple(
+            {
+                "external_id": o.broker_id,
+                "user_balance_id": o.balance_id,
+                "active_id": o.active_id,
+                "instrument_type": product.instrument_type,
+                "invest": o.amount,
+                "direction": o.direction,
+                "expiration": o.expiration,
+                "pnl": o.net_profit,
+                "status": "closed",
+            }
+            for o in self.list_orders()
+            if o.product is product and o.balance_id == balance_id and o.state is OrderState.SETTLED
+        )
+
+    async def submit_auto_order(
+        self, order_input, *, user_id, balance_id, currency, expiration, origin, gate
+    ):
+        self.check_thread()
+        now = self.transport.clock.now()
+        market = next(
+            s
+            for s in self.catalog.symbols
+            if (s.active_id, s.product) == (order_input.symbol, order_input.product)
+        )
+        order = Order(
+            uuid4().hex,
+            user_id,
+            balance_id,
+            "practice",
+            currency,
+            market.active_id,
+            market.symbol,
+            market.product,
+            order_input.direction,
+            order_input.amount,
+            order_input.duration_minutes,
+            expiration,
+            now,
+            auto=origin,
+        )
+        order = self.journal.reserve_auto(
+            order, uuid4().hex, now, lambda orders: gate(self.balances[0], market, now, orders)
+        )
+        self.submissions.append(order.local_id)
+        return self.journal.save(
+            replace(
+                order,
+                state=OrderState.ACCEPTED,
+                broker_id=str(10000 + len(self.submissions)),
+                acknowledged_at=now,
+            )
+        )
+
+    async def get_order(self, local_id):
+        order = self.journal.get(local_id)
+        return self.journal.save(
+            replace(
+                order,
+                state=OrderState.SETTLED,
+                net_profit=Decimal("0.85"),
+                settled_at=self.transport.clock.now(),
+            )
+        )
+
+    async def close(self):
+        self.journal.close()
+        await super().close()
+
+
 @unittest.skipUnless(QT_AVAILABLE, "Install the gui extra to run Qt watchlist tests")
 class WatchlistDesktopTests(unittest.TestCase):
     @classmethod
@@ -687,6 +777,7 @@ class WatchlistDesktopTests(unittest.TestCase):
         )
 
     def test_watches_five_pairs_switches_chart_and_reopens_saved_rows(self):
+        self._playback_step("Watching five markets and switching the Dashboard chart.")
         for row in range(6):
             self.add_watch(row, row + 1)
         view = self.window.watchlist.table
@@ -749,6 +840,7 @@ class WatchlistDesktopTests(unittest.TestCase):
         self.assertEqual(self.window.watchlist.table.item(0, 0).text(), "GBPUSD")
 
     def test_manual_order_still_reviews_and_submits_while_watching(self):
+        self._playback_step("Submitting one manual order through its review.")
         self.add_watch(0, 1)
         self.add_watch(1, 2)
         self.window.navigation[DASHBOARD_PAGE].click()
@@ -803,6 +895,9 @@ class WatchlistDesktopTests(unittest.TestCase):
         self.assertEqual(client.chart_calls.count(key), 1)
 
     def test_remembered_login_connects_on_reopen_and_forget_stops_it(self):
+        self._playback_step(
+            "Testing remembered login and reopening with the fixture credential store."
+        )
         self.close_window()
         store = MemoryLoginStore()
         self.open_window(credential_store=store, sign_in=False)
@@ -845,127 +940,205 @@ class WatchlistDesktopTests(unittest.TestCase):
         self.assertIsNone(store.saved)
         self.assertIn("Could not save", self.window.keychain_status.text())
 
-    def test_offline_plans_replay_five_pairs_and_keep_reports_after_restart(self):
+    def test_replay_five_pairs_without_plans_and_keep_candles_after_restart(self):
         self.close_window()
         self.open_window(sign_in=False)
         self.window.navigation[PLANS_PAGE].click()
         page = self.window.plans_page
-        self.wait_for(lambda: page.demo_plans.isEnabled())
-        page.demo_plans.click()
-        self.wait_for(lambda: page.plan_table.rowCount() == 5 and page.pending is None)
-        page.tabs.setCurrentIndex(1)
-        self.assertIn("All matching plans (5)", page.targets.currentText())
-        page.run.click()
-        self.wait_for(lambda: page.run_history.count() == 5 and page.report is not None)
-        self.assertEqual(len({result.instrument for result in page.view.reports}), 5)
+        self.wait_for(lambda: page.targets.count() == 6)
         self.assertEqual(
-            {result.strategy for result in page.view.reports}, {"Pullback", "Trend Following"}
+            tuple(page.tabs.tabText(i) for i in range(page.tabs.count())), ("Plans", "Replay")
+        )
+        page.tabs.setCurrentIndex(1)
+        self.assertEqual(page.plan_table.rowCount(), 0)
+        tested = 0
+        for index in range(page.targets.count()):
+            key = page.targets.itemData(index)
+            if key[2] is not Product.TURBO:
+                continue
+            page.targets.setCurrentIndex(index)
+            page.replay_strategy.setCurrentIndex(tested % 2)
+            page.run.click()
+            tested += 1
+            self.wait_for(
+                lambda tested=tested: page.run_history.count() == tested and page.pending is None
+            )
+            self.assertEqual(page.report.instrument, key[1])
+            self.assertTrue(page.replay_chart.series.candles)
+        self.assertEqual(page.plan_table.rowCount(), 0)
+        self.assertEqual(
+            {report.strategy for report in page.view.reports}, {"Pullback", "Trend Following"}
         )
         self.assertIn("Synthetic recording", page.summary.text())
-        self.assertGreater(page.log.rowCount(), 0)
+        self._playback_step(
+            "Replayed five markets. Candlestick playback and decision markers are available."
+        )
+        original_length = page.playhead.maximum()
+        page.play.click()
+        self.wait_for(lambda: page.playhead.value() < original_length)
+        page.play.click()
+        page.playhead.setValue(original_length)
         page.log.selectRow(0)
         self.assertTrue(page.detail.toPlainText())
-        self.assertEqual(self.clients[-1].login_attempts, [])
+        self.assertIsNotNone(page.replay_chart.replay_focus)
         self.assertEqual(self.clients[-1].submissions, [])
-        page.tabs.setCurrentIndex(0)
-        page.plan_table.selectRow(0)
-        page.fast.setValue(6)
-        page.save_plan.click()
-        self.wait_for(lambda: page.plan_table.item(0, 2).text() == "2" and page.pending is None)
-        self.assertEqual(page.plan_table.item(0, 3).text(), "Pending")
-        page.new_plan.click()
-        page.plan_name.setText("Custom fixture plan")
-        page.save_plan.click()
-        self.wait_for(lambda: page.plan_table.rowCount() == 6 and page.pending is None)
-        self.assertEqual(page.plan_table.item(5, 0).text(), "Custom fixture plan")
-        self.assertEqual(page.plan_table.item(5, 2).text(), "1")
         self.close_window()
         self.open_window(sign_in=False)
         self.window.navigation[PLANS_PAGE].click()
         new_page = self.window.plans_page
         self.wait_for(lambda: new_page.run_history.count() == 5 and new_page.report is not None)
-        self.assertEqual(new_page.plan_table.item(0, 2).text(), "2")
-        self.assertEqual(new_page.report.plan_version, 1)
+        self.assertEqual(len(new_page.replay_chart.series.candles), original_length)
 
-    def test_observe_five_pairs_updates_dashboard_and_never_creates_orders(self):
+    def test_replay_uses_broker_candles_and_never_creates_orders(self):
         self.close_window()
         self.open_window(client_type=ObserveFixtureClient)
-        self._playback_step("Connected to the fixture broker. Opening Plans.")
         client = self.clients[-1]
+        self.window.navigation[PLANS_PAGE].click()
+        page = self.window.plans_page
+        self.wait_for(lambda: page.targets.count() > 0 and page.pending is None)
+        page.new_plan.click()
+        market_row = next(
+            index
+            for index in range(page.market.count())
+            if page.market.itemData(index).key == ("977", "GBPUSD", Product.TURBO)
+        )
+        page.market.setCurrentIndex(market_row)
+        page.plan_name.setText("GBPUSD broker plan")
+        page.save_plan.click()
+        self.wait_for(lambda: page.plan_table.rowCount() == 1 and page.pending is None)
+        self.assertEqual(page.view.plans[0].settings.active_id, "977")
+        page.tabs.setCurrentIndex(1)
+        self.assertIs(page.source.currentData(), True)
+        index = next(
+            i
+            for i in range(page.targets.count())
+            if page.targets.itemData(i)[1:] == ("GBPUSD", Product.TURBO)
+        )
+        page.targets.setCurrentIndex(index)
+        page.replay_strategy.setCurrentText("Trend Following")
+        page.run.click()
+        self.wait_for(lambda: page.report is not None and page.pending is None)
+        chart = page.replay_chart.series
+        self.assertEqual(chart.active_id, "977")
+        self.assertEqual(page.report.instrument, "GBPUSD")
+        self.assertEqual(page.report.strategy, "Trend Following")
+        self.assertTrue(page.report.criteria.allow_candle_proxies)
+        self.assertIn("IQ Option candles", page.summary.text())
+        self.assertTrue(all(c.end <= client.feed_time for c in chart.candles))
+        self.assertEqual(
+            chart.candles[-1],
+            tuple(
+                candle
+                for candle in client.replay_data.series["77", 60].candles
+                if candle.end <= client.feed_time
+            )[-1],
+        )
+        self.assertEqual(client.orders, [])
+        self.assertEqual(client.submissions, [])
+        self.assertEqual(page.view.plans[0].name, "GBPUSD broker plan")
+        self._playback_step(
+            "Replay plotted the broker fixture's actual OHLC values without placing orders."
+        )
+
+    def test_practice_auto_reviews_two_pairs_and_reconciles_after_stop(self):
+        self.close_window()
+
+        def factory():
+            return PracticeFixtureClient(self.database)
+
+        self.open_window(client_type=factory)
+        used = {"EURUSD-OTC", "GBPUSD"}
         self.window.navigation[PLANS_PAGE].click()
         page = self.window.plans_page
         self.wait_for(lambda: page.demo_plans.isEnabled())
         page.demo_plans.click()
         self.wait_for(lambda: page.plan_table.rowCount() == 5 and page.pending is None)
-        self.assertFalse(page.observe.start.isEnabled())
-        blocked = (page.view.plans[0].plan_id,)
-        self.worker.request("observe_start", plan_ids=blocked, criteria=ObserveCriteria())
-        self.wait_for(lambda: "needs a passed Replay" in page.observe.status.text())
-        self.assertEqual(page.observe.view.runs, ())
-        self._playback_step("Five demo plans added. Observe is blocked until Replay passes.")
-        page.tabs.setCurrentIndex(1)
-        page.run.click()
-        self.wait_for(lambda: page.run_history.count() == 5 and page.report is not None)
-        self._playback_step("Five Replay reports saved. Starting Observe.")
-        page.tabs.setCurrentWidget(page.observe)
-        self.assertTrue(page.observe.start.isEnabled())
-        page.observe.start.click()
-        decisions = self.window.decisions
-        self.wait_for(
-            lambda: (
-                self.window.dashboard_tabs.currentWidget() is decisions
-                and len(decisions.view.runs) == 5
+        self.assertEqual(page.view.reports, ())
+        self.assertEqual(self.window.snapshot.watchlist, ())
+        page.open_run()
+        practice = page.practice
+        eligible = [
+            row
+            for row in range(practice.targets.rowCount())
+            if any(pair in practice.targets.item(row, 1).text() for pair in used)
+            and practice.targets.item(row, 2).text() == "Available for review"
+        ]
+        self.assertEqual(len(eligible), 2)
+        for row in eligible:
+            practice.targets.selectionModel().select(
+                practice.targets.model().index(row, 0),
+                QItemSelectionModel.SelectionFlag.Select | QItemSelectionModel.SelectionFlag.Rows,
             )
-        )
-        self.window.dashboard_tabs.setCurrentIndex(0)
-        self.window.watchlist.table.selectRow(3)
-        self.window.timeframe_buttons[300].click()
         self._playback_step(
-            "Five markets are being observed. The selected chart can change independently."
+            "Two selected plans are ready for Practice review without a Replay prerequisite."
         )
-        self.window.dashboard_tabs.setCurrentWidget(decisions)
+        self.worker.request("practice_start", token="unreviewed-fixture")
+        self.wait_for(lambda: "AUTO_REVIEW" in practice.feedback.text())
+        self.assertEqual(self.clients[-1].submissions, [])
+        self.assertTrue(practice.review_button.isEnabled())
+        practice.review_button.click()
+        self.wait_for(lambda: practice.review_dialog is not None)
+        practice.review_dialog.reject()
+        self.assertFalse(self.window.snapshot.practice.running)
+        self.assertEqual(self.clients[-1].submissions, [])
+        practice.review_button.click()
+        self.wait_for(lambda: practice.review_dialog is not None)
+        dialog = practice.review_dialog
+        from PySide6.QtWidgets import QCheckBox, QDialogButtonBox
+
+        confirm = dialog.findChild(QDialogButtonBox).button(QDialogButtonBox.StandardButton.Ok)
+        self.assertFalse(confirm.isEnabled())
+        dialog.findChild(QCheckBox).click()
+        confirm.click()
+        self.wait_for(
+            lambda: self.window.snapshot.practice.running and self.window.stop_auto.isVisible()
+        )
+        practice.targets.selectionModel().select(
+            practice.targets.model().index(eligible[0], 0),
+            QItemSelectionModel.SelectionFlag.ClearAndSelect
+            | QItemSelectionModel.SelectionFlag.Rows,
+        )
+        practice.plan_pause_button.click()
+        self.wait_for(lambda: len(self.window.snapshot.practice.paused_plans) == 1)
+        self.assertEqual(practice.plan_pause_button.text(), "Resume selected plan")
+        practice.plan_pause_button.click()
+        self.wait_for(
+            lambda: not self.window.snapshot.practice.paused_plans and not practice.pending
+        )
+        client = self.clients[-1]
         new_close = client.replay_data.start + 45 * 60
         self.worker._loop.call_soon_threadsafe(setattr, client, "feed_time", new_close + 2)
+        self.wait_for(lambda: len(self.window.snapshot.orders) == 2)
+        self.assertEqual({o.symbol for o in self.window.snapshot.orders}, used)
+        self.assertEqual(self.window.snapshot.practice.pending, 2)
+        self.assertTrue(
+            all(o.auto and o.state is OrderState.ACCEPTED for o in self.window.snapshot.orders)
+        )
+        self._playback_step("Both simulated orders are open. Stopping Auto from the global header.")
+        self.window.stop_auto.click()
+        self.wait_for(lambda: self.window.snapshot.practice.status == "Stopped")
+        self.assertFalse(self.window.stop_auto.isVisible())
+        accepted = next(i for i, event in enumerate(practice._events) if event[3] == "ACCEPTED")
+        practice.decisions.selectRow(accepted)
+        practice.orders_button.click()
+        self.assertEqual(self.window.pages.currentIndex(), 1)
+        self.assertIn("Signal", self.window.order_detail.toPlainText())
+        self.assertEqual(self.window.order_table.item(0, 7).text(), "Practice Auto")
+        self.window.reconcile_button.click()
         self.wait_for(
-            lambda: len([e for e in decisions.view.events if e.candle_close == new_close]) == 5
+            lambda: any(o.state is OrderState.SETTLED for o in self.window.snapshot.orders)
         )
-        events = [e for e in decisions.view.events if e.candle_close == new_close]
-        runs = {r.run_id: r for r in decisions.view.runs}
-        by_pair = {runs[event.run_id].symbol: event for event in events}
-        self.assertEqual(len({e.signal_id for e in events}), 5)
-        self.assertEqual(len({runs[e.run_id].symbol for e in events}), 5)
-        self.assertTrue(all(r.active_id in client.active_map for r in decisions.view.runs))
-        self.assertTrue(any(e.action == "Would enter" for e in events))
-        self.assertTrue(any(e.action == "Skip" and e.reason == "PAYOUT_BELOW_MIN" for e in events))
-        self.assertEqual(by_pair["EURUSD-OTC"].direction, "CALL")
-        self.assertEqual(by_pair["GBPUSD"].reason, "PAYOUT_BELOW_MIN")
-        self.assertEqual(len(decisions.latencies), 5)
-        self.assertLess(max(decisions.latencies), 2_000)
-        self.assertEqual(client.orders, [])
-        self.assertEqual(client.submissions, [])
-        reject = next(i for i, e in enumerate(decisions.filtered) if e.reason == "PAYOUT_BELOW_MIN")
-        decisions.log.selectRow(reject)
-        self.wait_for(lambda: "Fast SMA" in decisions.detail.toPlainText())
-        self._playback_step(
-            "Five decisions received. Inspecting the payout skip. Order intents and submissions: 0."
-        )
-        self.window.dashboard_tabs.setCurrentIndex(0)
-        self.assertEqual(self.window.watchlist.table.rowCount(), 5)
-        self.assertTrue(all(row.observing for row in self.window.snapshot.watchlist))
         self.window.navigation[PLANS_PAGE].click()
-        page.tabs.setCurrentIndex(0)
-        page.plan_table.selectRow(0)
-        edited = page.editing.plan_id
-        page.fast.setValue(6)
-        page.save_plan.click()
-        self.wait_for(
-            lambda: any(
-                run.plan_id == edited and run.end_reason == "Plan version changed"
-                for run in decisions.view.runs
-            )
-        )
-        self.assertEqual(page.plan_table.item(0, 3).text(), "Pending")
-        page.tabs.setCurrentWidget(page.observe)
-        page.observe.pause_all.click()
-        self.wait_for(lambda: all(run.ended_at is not None for run in decisions.view.runs))
-        self._playback_step("All Observe runs paused. UI playback passed.")
+        page.open_run()
+        report_file = self.database.with_name("practice-report.md")
+        with patch.object(QFileDialog, "getSaveFileName", return_value=(str(report_file), "")):
+            practice.report_button.click()
+            self.wait_for(report_file.exists)
+        self.assertIn("Insufficient evidence", report_file.read_text(encoding="utf-8"))
+        self.assertIn("Matched settled pairs 1", report_file.read_text(encoding="utf-8"))
+        self._playback_step("Order evidence and settlement remain available after Stop.")
+        self.close_window()
+        self.open_window(client_type=factory)
+        self.wait_for(lambda: len(self.window.snapshot.orders) == 2)
+        self.assertEqual(self.window.snapshot.practice.status, "Stopped")
+        self.assertEqual(self.clients[-1].submissions, [])

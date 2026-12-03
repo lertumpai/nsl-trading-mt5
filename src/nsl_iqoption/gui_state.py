@@ -1,12 +1,13 @@
 """Immutable snapshots and ticket validation shared by the desktop views."""
 
 import time
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from decimal import Decimal, InvalidOperation
 
 from .errors import BrokerError
 from .market_data import MarketSnapshot
 from .models import Balance, Order, OrderInput, OrderState, Product, SessionState, Symbol
+from .practice import PracticeView
 from .watchlist import WatchItem
 
 
@@ -15,6 +16,7 @@ class WatchRow:
     item: WatchItem
     price: MarketSnapshot
     observing: bool = False
+    watched: bool = True
 
 
 @dataclass(frozen=True)
@@ -32,6 +34,7 @@ class DesktopSnapshot:
     watchlist: tuple[WatchRow, ...] = ()
     saved_identifier: str | None = None
     keychain_warning: str | None = None
+    practice: PracticeView = field(default_factory=PracticeView)
 
     def now(self) -> float | None:
         age = time.monotonic() - self.sampled_at

@@ -1,12 +1,12 @@
 """Qt plan editor and offline replay workspace."""
 
+from dataclasses import replace
 from decimal import Decimal
 
-from PySide6.QtCore import QDateTime, QSignalBlocker, Qt, QTimeZone, Slot
+from PySide6.QtCore import QDateTime, QSignalBlocker, Qt, QTimer, QTimeZone, Slot
 from PySide6.QtWidgets import (
-    QCheckBox,
     QComboBox,
-    QDateTimeEdit,
+    QDialog,
     QDoubleSpinBox,
     QFileDialog,
     QFormLayout,
@@ -17,6 +17,7 @@ from PySide6.QtWidgets import (
     QPlainTextEdit,
     QProgressBar,
     QScrollArea,
+    QSlider,
     QSpinBox,
     QTableWidgetItem,
     QTabWidget,
@@ -24,12 +25,14 @@ from PySide6.QtWidgets import (
     QWidget,
 )
 
-from .gui_observe import ObserveControls
+from .gui_chart import PriceChart
+from .gui_practice import PracticePage
+from .gui_state import DesktopSnapshot, supported_minutes
 from .gui_widgets import button, card, label, table
-from .models import CHART_TIMEFRAMES, Product
+from .models import CHART_TIMEFRAMES, Product, SessionState
 from .plans import PlanSettings, RiskLimits, Strategy, StrategyParameters, TradePlan
-from .replay import ReplayCriteria, ReplayReport, ReplayWindow
-from .replay_workspace import RecordingMarket, ReplayRequest, ReplayView
+from .replay import ReplayReport
+from .replay_workspace import RecordingMarket, ReplayChartResult, ReplaySelection, ReplayView
 
 UTC = QTimeZone.utc()
 LOG_PAGE_SIZE = 200
@@ -52,14 +55,6 @@ def _money(value: float, low: float, high: float, places: int = 2) -> QDoubleSpi
 
 def _decimal(field: QDoubleSpinBox) -> Decimal:
     return Decimal(str(field.value()))
-
-
-def _date_field() -> QDateTimeEdit:
-    field = QDateTimeEdit()
-    field.setTimeZone(UTC)
-    field.setDisplayFormat("yyyy-MM-dd HH:mm:ss")
-    field.setCalendarPopup(True)
-    return field
 
 
 def _utc(at: int, fmt: str) -> str:
@@ -92,6 +87,7 @@ class PlansPage(QWidget):
         self.view: ReplayView | None = None
         self.editing: TradePlan | None = None
         self.report: ReplayReport | None = None
+        self._replay_candles = None
         self.pending: str | None = None
         self.running = False
         self.log_page = 0
@@ -99,11 +95,16 @@ class PlansPage(QWidget):
         layout.setContentsMargins(0, 0, 0, 0)
         self.message = label("", "muted", wrap=True)
         layout.addWidget(self.message)
+        self.snapshot = DesktopSnapshot()
+        self._market_signature = ()
         self.tabs = QTabWidget()
         self.tabs.addTab(self._plans_tab(), "Plans")
         self.tabs.addTab(self._replay_tab(), "Replay")
-        self.observe = ObserveControls(worker)
-        self.tabs.addTab(self.observe, "Observe")
+        self.run_dialog = QDialog(self)
+        self.run_dialog.setWindowTitle("Run plans on IQ Option Practice")
+        self.run_dialog.resize(1150, 680)
+        self.practice = PracticePage(worker)
+        QVBoxLayout(self.run_dialog).addWidget(self.practice)
         layout.addWidget(self.tabs, 1)
         self.worker.completed.connect(self._completed)
         self.worker.replay_progress.connect(self._progress)
@@ -120,12 +121,12 @@ class PlansPage(QWidget):
         self.demo_plans.clicked.connect(lambda: self._request("plans_demo"))
         actions.addWidget(self.new_plan)
         actions.addWidget(self.demo_plans)
-        observe = button("Observe…")
-        observe.clicked.connect(self._open_observe)
-        actions.addWidget(observe)
+        run_plans = button("Run plans…", primary=True)
+        run_plans.clicked.connect(self.open_run)
+        actions.addWidget(run_plans)
         actions.addStretch()
         left.addLayout(actions)
-        self.plan_table = table(["PLAN", "MARKET", "VERSION", "REPLAY"])
+        self.plan_table = table(["PLAN", "MARKET", "VERSION", "STRATEGY"])
         header = self.plan_table.horizontalHeader()
         header.setStretchLastSection(False)
         header.setSectionResizeMode(QHeaderView.ResizeMode.Stretch)
@@ -189,109 +190,169 @@ class PlansPage(QWidget):
 
     def _replay_tab(self) -> QWidget:
         page = QWidget()
-        layout = QHBoxLayout(page)
-        self.run_inputs, left = card()
-        self.dataset = label("Recording", "cardTitle", wrap=True)
-        left.addWidget(self.dataset)
-        files_row = QHBoxLayout()
+        layout = QVBoxLayout(page)
+        panel, content = card()
+        fields = QHBoxLayout()
+        self.run_inputs = QWidget()
+        row = QHBoxLayout(self.run_inputs)
+        row.setContentsMargins(0, 0, 0, 0)
+        self.source = QComboBox()
+        self.source.addItem("IQ Option history", True)
+        self.source.addItem("Local recording", False)
+        self.source.setCurrentIndex(1)
+        self.source.currentIndexChanged.connect(self._replay_markets)
+        self.targets = QComboBox()
+        self.targets.setMinimumContentsLength(17)
+        self.replay_strategy = QComboBox()
+        self.replay_strategy.addItems([item.value for item in Strategy])
+        for title, widget in (
+            ("Price source", self.source),
+            ("Market", self.targets),
+            ("Strategy", self.replay_strategy),
+        ):
+            field = QVBoxLayout()
+            field.addWidget(label(title, "small"))
+            field.addWidget(widget)
+            row.addLayout(field, 1)
         self.open_recording = button("Open JSON…")
         self.open_recording.clicked.connect(self._pick_recording)
         self.demo_recording = button("Use demo")
         self.demo_recording.clicked.connect(lambda: self._request("plans_dataset", path=None))
-        files_row.addWidget(self.open_recording)
-        files_row.addWidget(self.demo_recording)
-        left.addLayout(files_row)
-        fields = QFormLayout()
-        self.targets = QComboBox()
-        self.targets.setSizeAdjustPolicy(
-            QComboBox.SizeAdjustPolicy.AdjustToMinimumContentsLengthWithIcon
-        )
-        self.targets.setMinimumContentsLength(17)
-        self.calibration = _date_field()
-        self.start = _date_field()
-        self.end = _date_field()
-        self.funds = _money(100, 0.01, 1_000_000)
-        self.min_settled = _integer(3, 1, 100_000)
-        self.coverage = _money(70, 0, 100)
-        self.net_floor = _money(-10, -1_000_000, 1_000_000)
-        self.drawdown = _money(15, 0, 1_000_000)
-        for title, widget in (
-            ("Plans", self.targets),
-            ("Calibration starts (UTC)", self.calibration),
-            ("Evaluate from (UTC)", self.start),
-            ("Evaluate until (UTC)", self.end),
-            ("Starting funds / plan", self.funds),
-            ("Minimum settlements", self.min_settled),
-            ("Minimum coverage (%)", self.coverage),
-            ("Minimum net P/L", self.net_floor),
-            ("Maximum drawdown", self.drawdown),
-        ):
-            fields.addRow(title, widget)
-        left.addLayout(fields)
-        self.proxies = QCheckBox("Allow candle open / close price estimates")
-        left.addWidget(self.proxies)
-        left.addStretch()
-        scroll = _scroll(self.run_inputs)
-        scroll.setFixedWidth(430)
-        scroll.setHorizontalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
-        layout.addWidget(scroll)
-        result, right = card()
-        commands = QHBoxLayout()
+        row.addWidget(self.open_recording)
+        row.addWidget(self.demo_recording)
+        fields.addWidget(self.run_inputs, 1)
         self.run = button("Run replay", primary=True)
         self.run.clicked.connect(self._start)
-        self.cancel = button("Cancel replay")
+        self.cancel = button("Cancel")
         self.cancel.clicked.connect(lambda: self.worker.request("plans_replay_cancel"))
-        commands.addWidget(self.run)
-        commands.addWidget(self.cancel)
-        observe = button("Observe…")
-        observe.clicked.connect(self._observe_from_report)
-        commands.addWidget(observe)
+        fields.addWidget(self.run)
+        fields.addWidget(self.cancel)
+        content.addLayout(fields)
         self.progress = QProgressBar()
-        commands.addWidget(self.progress, 1)
-        right.addLayout(commands)
+        self.progress.setMaximumHeight(10)
+        content.addWidget(self.progress)
+        self.dataset = label("", "muted", wrap=True)
+        content.addWidget(self.dataset)
         self.run_history = QComboBox()
         self.run_history.setAccessibleName("Saved replay reports")
         self.run_history.currentIndexChanged.connect(self._choose_report)
-        right.addWidget(self.run_history)
-        self.summary = label("Run a plan to see its report and decision log.", wrap=True)
-        self.summary.setMinimumHeight(100)
-        right.addWidget(self.summary)
+        content.addWidget(self.run_history)
+        self.replay_chart = PriceChart()
+        self.replay_chart.setAccessibleName("Replay candlesticks with trade markers")
+        self.replay_chart.clear("Select a market and strategy, then run Replay.")
+        content.addWidget(self.replay_chart, 4)
+        playback = QHBoxLayout()
+        self.play = button("Play candles")
+        self.play.clicked.connect(self._toggle_playback)
+        self.playhead = QSlider(Qt.Orientation.Horizontal)
+        self.playhead.setAccessibleName("Replay candle position")
+        self.playhead.valueChanged.connect(self._seek)
+        self.play_position = label("", "small")
+        playback.addWidget(self.play)
+        playback.addWidget(self.playhead, 1)
+        playback.addWidget(self.play_position)
+        content.addLayout(playback)
+        self._play_timer = QTimer(self)
+        self._play_timer.setInterval(180)
+        self._play_timer.timeout.connect(self._next_candle)
+        self.summary = label("", wrap=True)
+        content.addWidget(self.summary)
         self.log = table(["TIME (UTC)", "ACTION", "DECISION", "EXPIRY (UTC)", "P/L"])
         self.log.itemSelectionChanged.connect(self._show_event)
-        right.addWidget(self.log, 1)
+        self.log.setMaximumHeight(180)
+        content.addWidget(self.log, 2)
         paging = QHBoxLayout()
         self.previous_log = button("Previous")
         self.previous_log.clicked.connect(lambda: self._change_log_page(-1))
         self.next_log = button("Next")
         self.next_log.clicked.connect(lambda: self._change_log_page(1))
         self.log_page_label = label("", "small")
-        self.log_page_label.setMinimumWidth(110)
         paging.addWidget(self.previous_log)
-        paging.addWidget(self.log_page_label)
         paging.addWidget(self.next_log)
+        paging.addWidget(self.log_page_label)
         paging.addStretch()
-        right.addLayout(paging)
+        content.addLayout(paging)
         self.detail = QPlainTextEdit()
         self.detail.setReadOnly(True)
-        self.detail.setPlaceholderText("Select an event to see the rule and evidence.")
-        self.detail.setMaximumHeight(82)
-        right.addWidget(self.detail)
-        layout.addWidget(result, 1)
+        self.detail.setPlaceholderText("Select a decision to locate its candle.")
+        self.detail.setMaximumHeight(58)
+        content.addWidget(self.detail)
+        layout.addWidget(panel, 1)
         return page
 
     def open(self) -> None:
         if self.view is None and self.pending is None:
             self._request("plans_open")
 
-    def _open_observe(self) -> None:
-        self.tabs.setCurrentWidget(self.observe)
+    def open_run(self) -> None:
         if self.editing:
-            self.observe.select_plan(self.editing.plan_id)
+            self.practice.select_plan(self.editing.plan_id)
+        self.run_dialog.show()
+        self.run_dialog.raise_()
 
-    def _observe_from_report(self) -> None:
-        self.tabs.setCurrentWidget(self.observe)
-        if self.report:
-            self.observe.select_plan(self.report.plan_id)
+    def set_snapshot(self, snapshot: DesktopSnapshot) -> None:
+        before = bool(self.snapshot.symbols and self.snapshot.state is SessionState.CONNECTED)
+        self.snapshot = snapshot
+        self.practice.set_snapshot(snapshot)
+        after = bool(snapshot.symbols and snapshot.state is SessionState.CONNECTED)
+        symbols = self._broker_markets()
+        if symbols != self._market_signature:
+            self._market_signature = symbols
+            self._load_plan_markets()
+            if after and not before:
+                self.source.setCurrentIndex(0)
+            self._replay_markets()
+
+    def _broker_markets(self) -> tuple[RecordingMarket, ...]:
+        if self.snapshot.state is not SessionState.CONNECTED:
+            return ()
+        return tuple(
+            sorted(
+                (
+                    RecordingMarket(
+                        (s.active_id, s.symbol, s.product),
+                        tuple(dict(CHART_TIMEFRAMES).values()),
+                        supported_minutes(s),
+                    )
+                    for s in self.snapshot.symbols
+                    if supported_minutes(s)
+                ),
+                key=lambda entry: (entry.key[1], entry.key[2]),
+            )
+        )
+
+    def _load_plan_markets(self) -> None:
+        current = self.market.currentData()
+        key = current.key if current else None
+        markets = self._market_signature or (self.view.markets if self.view else ())
+        with QSignalBlocker(self.market):
+            self.market.clear()
+            for market in markets:
+                self.market.addItem(f"{market.key[1]} · {market.key[2].title()}", market)
+                if market.key == key:
+                    self.market.setCurrentIndex(self.market.count() - 1)
+        self._market_options()
+
+    def _replay_markets(self) -> None:
+        broker = bool(self.source.currentData())
+        previous = self.targets.currentData()
+        markets = self._market_signature if broker else (self.view.markets if self.view else ())
+        with QSignalBlocker(self.targets):
+            self.targets.clear()
+            for market in markets:
+                self.targets.addItem(f"{market.key[1]} · {market.key[2].title()}", market.key)
+                if market.key == previous:
+                    self.targets.setCurrentIndex(self.targets.count() - 1)
+        if broker:
+            self.dataset.setText(
+                "IQ Option candles. Simulated fills use candle prices and current product settings."
+                if markets
+                else "Connect to IQ Option to load historical candles."
+            )
+        elif self.view:
+            source = "Synthetic demo" if self.view.synthetic else "Local recording"
+            self.dataset.setText(f"{source} · {self.view.dataset_name}")
+        self._controls()
 
     def _request(self, operation: str, **values: object) -> bool:
         if self.pending is not None:
@@ -314,6 +375,8 @@ class PlansPage(QWidget):
         self.run.setEnabled(idle and self.targets.count() > 0)
         self.cancel.setEnabled(self.running and self.pending is None)
         self.run_history.setEnabled(idle and self.run_history.count() > 0)
+        self.play.setEnabled(idle and self._replay_candles is not None)
+        self.playhead.setEnabled(idle and self._replay_candles is not None)
         self.previous_log.setEnabled(self.log_page > 0)
         self.next_log.setEnabled(
             self.report is not None
@@ -325,6 +388,7 @@ class PlansPage(QWidget):
             self, "Open replay recording", "", "JSON recordings (*.json)"
         )
         if path:
+            self.source.setCurrentIndex(1)
             self._request("plans_dataset", path=path)
 
     def _market_options(self) -> None:
@@ -352,8 +416,8 @@ class PlansPage(QWidget):
                 self.plan_table.clearSelection()
         self.plan_name.setText(plan.name if plan else "")
         settings = plan.settings if plan else None
-        keys = {market.key for market in self.view.markets}
-        markets = self.view.markets
+        markets = self._market_signature or self.view.markets
+        keys = {market.key for market in markets}
         if settings and settings.market_key not in keys:
             markets = (
                 *markets,
@@ -395,14 +459,12 @@ class PlansPage(QWidget):
             (self.cooldown, risk.cooldown_seconds),
         ):
             field.setValue(value)
-        self.plan_status.setText(
-            f"Version {plan.version} · Replay {self._stage(plan)}" if plan else "New plan"
-        )
+        self.plan_status.setText(f"Version {plan.version}" if plan else "New plan")
 
     def _save(self) -> None:
         market = self.market.currentData()
         if market is None:
-            self.message.setText("Select a recorded market.")
+            self.message.setText("Select a market.")
             return
         try:
             params = StrategyParameters(
@@ -435,39 +497,18 @@ class PlansPage(QWidget):
             expected_version=self.editing.version if self.editing else None,
         )
 
-    def _stage(self, plan: TradePlan) -> str:
-        report = next(
-            (
-                r
-                for r in self.view.reports
-                if (r.plan_id, r.plan_version) == (plan.plan_id, plan.version)
-            ),
-            None,
-        )
-        if report is None:
-            return "Pending"
-        return f"{report.status} · synthetic" if report.synthetic else report.status.value
-
     def _start(self) -> None:
-        window = ReplayWindow(
-            *(
-                field.dateTime().toSecsSinceEpoch()
-                for field in (self.calibration, self.start, self.end)
-            )
+        market = self.targets.currentData()
+        if market is None:
+            return
+        request = ReplaySelection(
+            market, Strategy(self.replay_strategy.currentText()), bool(self.source.currentData())
         )
-        criteria = ReplayCriteria(
-            _decimal(self.funds),
-            self.min_settled.value(),
-            _decimal(self.coverage),
-            _decimal(self.net_floor),
-            _decimal(self.drawdown),
-            self.proxies.isChecked(),
-        )
-        request = ReplayRequest(self.targets.currentData(), window, criteria)
         self.running = self._request("plans_replay_start", request=request)
         if self.running:
+            self._pause_playback()
             self.progress.setValue(0)
-            self.message.setText("Running offline replay…")
+            self.message.setText("Loading candles and running Replay…")
         self._controls()
 
     def _choose_report(self) -> None:
@@ -483,20 +524,9 @@ class PlansPage(QWidget):
     def _update_view(self, view: ReplayView, *, show_latest: bool = False) -> None:
         new_data = self.view is None or self.view.dataset_id != view.dataset_id
         self.view = view
-        self.observe.set_plans(view)
-        self.dataset.setText(
-            f"{view.dataset_name}\n{'Synthetic data' if view.synthetic else 'Recorded data'}"
-        )
-        if new_data:
-            start, end = (
-                QDateTime.fromSecsSinceEpoch(view.start, UTC),
-                QDateTime.fromSecsSinceEpoch(view.end, UTC),
-            )
-            for field in (self.calibration, self.start, self.end):
-                field.setDateTimeRange(start, end)
-            self.calibration.setDateTime(start)
-            self.start.setDateTime(start.addSecs((view.end - view.start) // 4))
-            self.end.setDateTime(end)
+        self.practice.set_plans(view)
+        self._load_plan_markets()
+        self._replay_markets()
         key = view.saved_plan_id or (self.editing.plan_id if self.editing else None)
         with QSignalBlocker(self.plan_table):
             self.plan_table.setRowCount(len(view.plans))
@@ -507,7 +537,7 @@ class PlansPage(QWidget):
                         plan.name,
                         f"{settings.symbol} · {settings.product.title()}",
                         str(plan.version),
-                        self._stage(plan),
+                        plan.settings.strategy.value,
                     )
                 ):
                     self.plan_table.setItem(row, col, QTableWidgetItem(value))
@@ -516,25 +546,6 @@ class PlansPage(QWidget):
                     self.plan_table.selectRow(row)
         if new_data or view.saved_plan_id:
             self._edit(next((plan for plan in view.plans if plan.plan_id == key), None))
-        elif self.editing:
-            self.plan_status.setText(
-                f"Version {self.editing.version} · Replay {self._stage(self.editing)}"
-            )
-        selected = self.targets.currentData()
-        self.targets.clear()
-        markets = {(market.key, size) for market in view.markets for size in market.timeframes}
-        eligible = [
-            p for p in view.plans if (p.settings.market_key, p.settings.timeframe) in markets
-        ]
-        if eligible:
-            self.targets.addItem(
-                f"All matching plans ({len(eligible)})", tuple(p.plan_id for p in eligible)
-            )
-        for plan in eligible:
-            self.targets.addItem(f"{plan.name} · v{plan.version}", (plan.plan_id,))
-        index = self.targets.findData(selected)
-        if index >= 0:
-            self.targets.setCurrentIndex(index)
         current = self.run_history.currentData()
         with QSignalBlocker(self.run_history):
             self.run_history.clear()
@@ -549,8 +560,25 @@ class PlansPage(QWidget):
         if view.reports and (show_latest or self.report is None):
             self._choose_report()
 
-    def _show_report(self, report: ReplayReport) -> None:
-        self.report = report
+    def _show_report(self, result: ReplayChartResult) -> None:
+        report = self.report = result.report
+        self._pause_playback()
+        self._replay_candles = result.candles if result.candles and result.candles.candles else None
+        if self._replay_candles is not None:
+            length = len(self._replay_candles.candles)
+            with QSignalBlocker(self.playhead):
+                self.playhead.setRange(1, length)
+                self.playhead.setValue(length)
+            self.replay_chart.reset_view()
+            self.replay_chart.replay_markers = {
+                event.at: event.action
+                for event in report.events
+                if event.action in ("CALL", "PUT", "Win", "Loss", "Draw")
+            }
+            self._seek(length)
+        else:
+            self.play_position.clear()
+            self.replay_chart.clear("Candle source unavailable for this earlier report.")
         self.log_page = 0
         metrics = report.metrics
         evidence = "Synthetic recording" if report.synthetic else "Recorded data"
@@ -569,6 +597,40 @@ class PlansPage(QWidget):
             f"net P/L ≥ {criteria.min_net_pnl}, drawdown ≤ {criteria.max_drawdown}."
         )
         self._render_log()
+
+    def _pause_playback(self) -> None:
+        self._play_timer.stop()
+        self.play.setText("Play candles")
+
+    def _toggle_playback(self) -> None:
+        if self._play_timer.isActive():
+            self._pause_playback()
+            return
+        if self.playhead.value() == self.playhead.maximum():
+            candles = self._replay_candles.candles
+            start = next(
+                (i for i, candle in enumerate(candles) if candle.end >= self.report.window.start), 0
+            )
+            self.playhead.setValue(max(1, start + 1))
+        self.play.setText("Pause")
+        self._play_timer.start()
+
+    def _next_candle(self) -> None:
+        if self.playhead.value() >= self.playhead.maximum():
+            self._pause_playback()
+        else:
+            self.playhead.setValue(self.playhead.value() + 1)
+
+    def _seek(self, count: int) -> None:
+        if self._replay_candles is None or count < 1:
+            return
+        candles = self._replay_candles.candles[:count]
+        self.replay_chart.offset = 0
+        self.replay_chart.replay_focus = None
+        self.replay_chart.set_series(replace(self._replay_candles, candles=candles))
+        self.play_position.setText(
+            f"{count}/{len(self._replay_candles.candles)} · {_utc(candles[-1].end, 'HH:mm:ss')} UTC"
+        )
 
     def _change_log_page(self, delta: int) -> None:
         self.log_page += delta
@@ -602,6 +664,19 @@ class PlansPage(QWidget):
         if self.report is not None and row >= 0:
             event = self.report.events[self.log_page * LOG_PAGE_SIZE + row]
             self.detail.setPlainText(event.detail)
+            if self._replay_candles is not None:
+                index = next(
+                    (
+                        i
+                        for i, candle in enumerate(self._replay_candles.candles)
+                        if candle.end == event.at
+                    ),
+                    None,
+                )
+                if index is not None and index >= self.playhead.value():
+                    self._pause_playback()
+                    self.playhead.setValue(index + 1)
+            self.replay_chart.focus_replay_time(event.at)
 
     @Slot(str, object, object)
     def _completed(self, operation: str, value: object, error: object) -> None:
@@ -615,7 +690,7 @@ class PlansPage(QWidget):
             self.running = False
         if isinstance(value, ReplayView):
             self._update_view(value, show_latest=operation == "plans_replay_done")
-        elif isinstance(value, ReplayReport):
+        elif isinstance(value, ReplayChartResult):
             self._show_report(value)
         if error:
             self.message.setText(error[1])
@@ -626,5 +701,5 @@ class PlansPage(QWidget):
                 "Replay finished. Select any saved report to inspect its decisions."
             )
         elif operation in ("plans_open", "plans_dataset", "plans_demo"):
-            self.message.setText("Choose a plan or add demo plans to try Replay offline.")
+            self.message.setText("Choose a saved plan or open Replay.")
         self._controls()

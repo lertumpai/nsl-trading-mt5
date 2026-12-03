@@ -16,6 +16,7 @@ from .journal import OrderJournal
 from .models import (
     CHART_TIMEFRAMES,
     AuthChallenge,
+    AutoOrigin,
     Balance,
     CandleSeries,
     CandleUpdate,
@@ -551,47 +552,145 @@ class IQOptionClient:
             now = self.transport.clock.now()
             validate_expiration(symbol, order.expiration, now)
             order = self.journal.claim(order.local_id, str(uuid.uuid4()), now)
-            log.info("Submitting order local_id=%s request_id=%s", order.local_id, order.request_id)
+            return await self._send_claimed_order(order)
+
+    async def submit_auto_order(
+        self,
+        order_input: OrderInput,
+        *,
+        user_id: str,
+        balance_id: str,
+        currency: str,
+        expiration: int,
+        origin: AutoOrigin,
+        gate: Callable[[Balance, Symbol, float, tuple[Order, ...]], None],
+    ) -> Order:
+        self._require_connection()
+        async with self._trade_lock:
+            await self._load_balances()
+            symbol = await self._fresh_symbol(order_input.symbol, order_input.product)
+            self._require_connection()
+            balance = self._balance(balance_id)
+            if (
+                self.user_id != user_id
+                or self.selected_balance_id != balance_id
+                or balance.mode != "practice"
+                or balance.currency != currency
+            ):
+                raise BrokerError("AUTO_ACCOUNT", "The reviewed Practice balance is unavailable.")
+            self._validate_stake(order_input.amount, balance, symbol)
+            if order_input.direction not in ("call", "put"):
+                raise BrokerError("INVALID_DIRECTION", "Select CALL or PUT.")
+            now = self.transport.clock.now()
+            if (
+                now >= origin.cutoff_at
+                or expiration_for(symbol, order_input.duration_minutes, origin.candle_close)
+                != expiration
+            ):
+                raise BrokerError(
+                    "PURCHASE_WINDOW_CLOSED", "The reviewed purchase window changed or closed."
+                )
+            validate_expiration(symbol, expiration, now)
+            order = Order(
+                str(uuid.uuid4()),
+                user_id,
+                balance.id,
+                balance.mode,
+                balance.currency,
+                symbol.active_id,
+                symbol.symbol,
+                symbol.product,
+                order_input.direction,
+                order_input.amount,
+                order_input.duration_minutes,
+                expiration,
+                time.time(),
+                auto=origin,
+            )
+
+            def validate(orders: tuple[Order, ...]) -> None:
+                # No await from this guard through commitment and entry into the socket send.
+                at = self.transport.clock.now()
+                if at >= origin.cutoff_at:
+                    raise BrokerError("PURCHASE_WINDOW_CLOSED", "The original cutoff has passed.")
+                validate_expiration(symbol, expiration, at)
+                self._check_unknown(balance.id, acknowledged=False)
+                gate(balance, symbol, at, orders)
+
+            claimed = self.journal.reserve_auto(order, str(uuid.uuid4()), now, validate)
             try:
-                response = await self.transport.request(
-                    order_body(order), expected={"option", "result"}, request_id=order.request_id
-                )
-                if not isinstance(response, dict) or not response.get("id"):
-                    return self._unknown(order)
-                broker_id = identifier(response["id"])
-                current = self.journal.get(order.local_id)
-                if current.state is OrderState.SETTLED:
-                    return current
-                if current.broker_id and current.broker_id != broker_id:
-                    return self._unknown(current)
-                self._balance_dirty = True
+                # A slow SQLite commit can consume the last part of the purchase window.
+                at = self.transport.clock.now()
+                if at >= origin.cutoff_at:
+                    raise BrokerError("PURCHASE_WINDOW_CLOSED", "The original cutoff has passed.")
+                validate_expiration(symbol, expiration, at)
+            except BrokerError as error:
                 return self.journal.save(
-                    replace(
-                        current, state=OrderState.ACCEPTED, broker_id=broker_id, error_code=None
-                    )
+                    replace(claimed, state=OrderState.REJECTED, error_code=error.code, sent_at=None)
                 )
-            except asyncio.CancelledError:
-                self._unknown(order)
-                raise
-            except RequestError as error:
-                if not error.may_have_sent:
+            return await self._send_claimed_order(claimed)
+
+    def _evidence_time(self) -> float:
+        try:
+            return self.transport.clock.now()
+        except BrokerError:
+            return time.time()
+
+    async def _send_claimed_order(self, order: Order) -> Order:
+        log.info("Submitting order local_id=%s request_id=%s", order.local_id, order.request_id)
+        try:
+            response = await self.transport.request(
+                order_body(order), expected={"option", "result"}, request_id=order.request_id
+            )
+            if not isinstance(response, dict) or not response.get("id"):
+                return self._unknown(order)
+            broker_id = identifier(response["id"])
+            current = self.journal.get(order.local_id)
+            if current.state is OrderState.SETTLED:
+                if current.broker_id == broker_id and current.acknowledged_at is None:
                     return self.journal.save(
-                        replace(order, state=OrderState.REJECTED, error_code=error.code)
+                        replace(current, acknowledged_at=self._evidence_time())
                     )
-                return self._unknown(order)
-            except BrokerRejection as error:
-                current = self.journal.get(order.local_id)
-                if current.broker_id:
-                    return current
-                return self.journal.save(
-                    replace(current, state=OrderState.REJECTED, error_code=error.code)
+                return current
+            if current.broker_id and current.broker_id != broker_id:
+                return self._unknown(current)
+            self._balance_dirty = True
+            return self.journal.save(
+                replace(
+                    current,
+                    state=OrderState.ACCEPTED,
+                    broker_id=broker_id,
+                    error_code=None,
+                    acknowledged_at=current.acknowledged_at or self._evidence_time(),
                 )
-            except BrokerError:
-                # A parser error after transmission cannot prove rejection.
-                return self._unknown(order)
-            except BaseException:
-                self._unknown(order)
-                raise
+            )
+        except asyncio.CancelledError:
+            self._unknown(order)
+            raise
+        except RequestError as error:
+            if not error.may_have_sent:
+                return self.journal.save(
+                    replace(order, state=OrderState.REJECTED, error_code=error.code)
+                )
+            return self._unknown(order)
+        except BrokerRejection as error:
+            current = self.journal.get(order.local_id)
+            if current.broker_id:
+                return current
+            return self.journal.save(
+                replace(
+                    current,
+                    state=OrderState.REJECTED,
+                    error_code=error.code,
+                    acknowledged_at=current.acknowledged_at or self._evidence_time(),
+                )
+            )
+        except BrokerError:
+            # A parser error after transmission cannot prove rejection.
+            return self._unknown(order)
+        except BaseException:
+            self._unknown(order)
+            raise
 
     def _unknown(self, order: Order) -> Order:
         current = self.journal.get(order.local_id)
@@ -612,12 +711,34 @@ class IQOptionClient:
             raise BrokerError(
                 "ACCOUNT_UNAVAILABLE", "This order belongs to another account; log in as its owner."
             )
-        if not reconcile or order.state in (
-            OrderState.PREPARED,
-            OrderState.REJECTED,
-            OrderState.SETTLED,
+        if (
+            not reconcile
+            or order.state
+            in (
+                OrderState.PREPARED,
+                OrderState.REJECTED,
+            )
+            or (order.state is OrderState.SETTLED and order.net_profit is not None)
         ):
             return order
+        history = await self._position_history(order.balance_id, order.product)
+        matches = [p for p in history if self._position_matches(order, p)]
+        unique = {str(p.get("external_id", p.get("id"))): p for p in matches}
+        if len(unique) == 1:
+            return self._apply_position(order, next(iter(unique.values())))
+        if len(unique) > 1:
+            log.warning("Ambiguous history match local_id=%s", order.local_id)
+        return self.journal.get(order.local_id)
+
+    async def practice_history(self, balance_id: str, product: Product) -> tuple[dict, ...]:
+        """Read broker history for the selected Practice balance without changing any order."""
+        if self.selected_balance_id != balance_id or self._balance(balance_id).mode != "practice":
+            raise BrokerError(
+                "AUTO_ACCOUNT", "Select the reviewed Practice balance to verify history."
+            )
+        return await self._position_history(balance_id, product)
+
+    async def _position_history(self, balance_id: str, product: Product) -> tuple[dict, ...]:
         self._require_connection()
         history = []
         for offset in range(0, 10000, 100):
@@ -627,8 +748,8 @@ class IQOptionClient:
                     "2.0",
                     {
                         "user_id": int(self.user_id),
-                        "user_balance_id": int(order.balance_id),
-                        "instrument_types": [order.product.instrument_type],
+                        "user_balance_id": int(balance_id),
+                        "instrument_types": [product.instrument_type],
                         "offset": offset,
                         "limit": 100,
                     },
@@ -643,13 +764,7 @@ class IQOptionClient:
             history.extend(positions)
             if len(positions) < 100:
                 break
-        matches = [p for p in history if self._position_matches(order, p)]
-        unique = {str(p.get("external_id", p.get("id"))): p for p in matches}
-        if len(unique) == 1:
-            return self._apply_position(order, next(iter(unique.values())))
-        if len(unique) > 1:
-            log.warning("Ambiguous history match local_id=%s", order.local_id)
-        return self.journal.get(order.local_id)
+        return tuple(history)
 
     def _position_matches(self, order: Order, position: dict) -> bool:
         if (
@@ -670,12 +785,19 @@ class IQOptionClient:
 
     def _apply_position(self, order: Order, position: dict) -> Order:
         current = self.journal.get(order.local_id)
-        if current.state is OrderState.SETTLED:
+        closed = position.get("status") in ("closed", "settled")
+        if current.state is OrderState.SETTLED and (current.net_profit is not None or not closed):
             return current
         broker_id = identifier(position.get("external_id", current.broker_id))
-        if position.get("status") not in ("closed", "settled"):
+        if not closed:
             return self.journal.save(
-                replace(current, state=OrderState.ACCEPTED, broker_id=broker_id, error_code=None)
+                replace(
+                    current,
+                    state=OrderState.ACCEPTED,
+                    broker_id=broker_id,
+                    error_code=None,
+                    acknowledged_at=current.acknowledged_at or self._evidence_time(),
+                )
             )
         gross = decimal(position.get("close_profit"), optional=True)
         net = decimal(position.get("pnl"), optional=True)
@@ -686,8 +808,9 @@ class IQOptionClient:
                 current,
                 state=OrderState.SETTLED,
                 broker_id=broker_id,
-                gross_return=gross,
+                gross_return=gross if gross is not None else current.gross_return,
                 net_profit=net,
+                settled_at=current.settled_at or self._evidence_time(),
                 error_code=None,
             )
         )
@@ -718,7 +841,12 @@ class IQOptionClient:
                     OrderState.UNKNOWN,
                 ):
                     self.journal.save(
-                        replace(order, state=OrderState.REJECTED, error_code=failure.code)
+                        replace(
+                            order,
+                            state=OrderState.REJECTED,
+                            error_code=failure.code,
+                            acknowledged_at=self._evidence_time(),
+                        )
                     )
             return
         if name == "option" and isinstance(payload, dict) and payload.get("id"):
@@ -733,6 +861,7 @@ class IQOptionClient:
                                 order,
                                 state=OrderState.ACCEPTED,
                                 broker_id=identifier(payload["id"]),
+                                acknowledged_at=self._evidence_time(),
                                 error_code=None,
                             )
                         )
@@ -740,10 +869,9 @@ class IQOptionClient:
                         pass
         if name == "position-changed" and isinstance(payload, dict):
             for order in self.journal.list(self.user_id):
-                if order.state in (
-                    OrderState.SUBMITTING,
-                    OrderState.UNKNOWN,
-                    OrderState.ACCEPTED,
+                if (
+                    order.state in (OrderState.SUBMITTING, OrderState.UNKNOWN, OrderState.ACCEPTED)
+                    or (order.state is OrderState.SETTLED and order.net_profit is None)
                 ) and self._position_matches(order, payload):
                     try:
                         self._apply_position(order, payload)

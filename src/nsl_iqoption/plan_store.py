@@ -6,7 +6,7 @@ from decimal import Decimal
 from pathlib import Path
 from uuid import uuid4
 
-from .models import Product
+from .models import Candle, CandleSeries, Product
 from .plans import PlanSettings, RiskLimits, Strategy, StrategyParameters, TradePlan
 from .protocol import dumps, loads
 from .replay import (
@@ -36,6 +36,9 @@ class PlanStore:
                 id TEXT PRIMARY KEY, plan_id TEXT NOT NULL, version INTEGER NOT NULL,
                 summary TEXT NOT NULL, events TEXT NOT NULL,
                 FOREIGN KEY (plan_id, version) REFERENCES trade_plan_versions(plan_id, version)
+            );
+            CREATE TABLE IF NOT EXISTS replay_trials (
+                id TEXT PRIMARY KEY, summary TEXT NOT NULL, events TEXT NOT NULL, candles TEXT NOT NULL
             );
         """)
 
@@ -109,12 +112,45 @@ class PlanStore:
             )
 
     def recent_runs(self) -> tuple[ReplayReport, ...]:
-        rows = self._db.execute("SELECT summary FROM replay_runs ORDER BY rowid DESC")
-        return tuple(_report(raw) for (raw,) in rows)
+        rows = self._db.execute("""
+            SELECT summary FROM replay_trials ORDER BY rowid DESC
+        """)
+        reports = [_report(raw) for (raw,) in rows]
+        reports.extend(
+            _report(raw)
+            for (raw,) in self._db.execute("SELECT summary FROM replay_runs ORDER BY rowid DESC")
+        )
+        return tuple(sorted(reports, key=lambda report: report.created_at, reverse=True))
+
+    def save_trial(self, report: ReplayReport, candles: CandleSeries) -> None:
+        values = asdict(report)
+        events = values.pop("events")
+        with self._db:
+            self._db.execute(
+                "INSERT INTO replay_trials VALUES (?, ?, ?, ?)",
+                (report.run_id, dumps(values), dumps(events), dumps(asdict(candles))),
+            )
+
+    def trial_candles(self, run_id: str) -> CandleSeries | None:
+        row = self._db.execute("SELECT candles FROM replay_trials WHERE id=?", (run_id,)).fetchone()
+        if row is None:
+            return None
+        data = loads(row[0])
+        return CandleSeries(
+            data["active_id"],
+            data["timeframe"],
+            tuple(
+                Candle(**_decimals(bar, "open", "high", "low", "close", "volume"))
+                for bar in data["candles"]
+            ),
+            float(data["server_time"]),
+        )
 
     def read_run(self, run_id: str) -> ReplayReport:
         row = self._db.execute(
-            "SELECT summary, events FROM replay_runs WHERE id=?", (run_id,)
+            """SELECT summary, events FROM replay_trials WHERE id=?
+               UNION ALL SELECT summary, events FROM replay_runs WHERE id=?""",
+            (run_id, run_id),
         ).fetchone()
         if row is None:
             raise ValueError("The saved replay was not found.")

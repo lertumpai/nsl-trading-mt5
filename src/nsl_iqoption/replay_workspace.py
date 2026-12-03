@@ -4,8 +4,9 @@ import asyncio
 from collections.abc import Callable
 from dataclasses import dataclass
 from pathlib import Path
+from uuid import NAMESPACE_URL, uuid5
 
-from .models import Product
+from .models import CandleSeries, Product
 from .plan_store import PlanStore
 from .plans import PlanSettings, Strategy, TradePlan
 from .replay import ReplayCriteria, ReplayReport, ReplayStatus, ReplayWindow, run_replay
@@ -37,6 +38,19 @@ class ReplayRequest:
     plan_ids: tuple[str, ...]
     window: ReplayWindow
     criteria: ReplayCriteria
+
+
+@dataclass(frozen=True)
+class ReplaySelection:
+    market: tuple[str, str, Product]
+    strategy: Strategy
+    broker_history: bool
+
+
+@dataclass(frozen=True)
+class ReplayChartResult:
+    report: ReplayReport
+    candles: CandleSeries | None
 
 
 class ReplayWorkspace:
@@ -71,10 +85,51 @@ class ReplayWorkspace:
         return self.view()
 
     def save_plan(self, **values) -> ReplayView:
-        if not self.dataset.supports(values["settings"]):
-            raise ValueError("Choose a market and timeframe available in the recording.")
         plan = self.store.save_plan(**values)
         return self.view(plan.plan_id)
+
+    async def run_selection(self, selection, dataset, progress) -> ReplayView:
+        market = next((item for item in dataset.markets if item.key == selection.market), None)
+        if market is None:
+            raise ValueError("Choose a market available in the selected price source.")
+        timeframe = min(size for active, size in dataset.series if active == market.active_id)
+        expiry = min(market.expiries, default=1 if market.product is Product.TURBO else 15)
+        settings = PlanSettings(*market.key, timeframe, expiry, selection.strategy)
+        trial_key = uuid5(
+            NAMESPACE_URL, f"nsl:replay:{dataset.dataset_id}:{market.key}:{selection.strategy}"
+        ).hex
+        plan = TradePlan(trial_key, f"{market.symbol} {selection.strategy}", 1, settings)
+        candles = dataset.series[market.active_id, timeframe]
+        window = ReplayWindow(
+            dataset.start, dataset.start + (dataset.end - dataset.start) // 4, dataset.end
+        )
+        report = await run_replay(
+            plan,
+            dataset,
+            window,
+            ReplayCriteria(allow_candle_proxies=selection.broker_history),
+            lambda step, count: progress(int(100 * step / count), plan.name),
+        )
+        self.store.save_trial(report, candles)
+        return self.view()
+
+    def report_chart(self, run_id: str) -> ReplayChartResult:
+        report = self.store.read_run(run_id)
+        candles = self.store.trial_candles(run_id)
+        if candles is None and report.dataset_id == self.dataset.dataset_id:
+            plan = next(
+                (
+                    p
+                    for p in self.store.plans()
+                    if p.plan_id == report.plan_id and p.version == report.plan_version
+                ),
+                None,
+            )
+            if plan is not None:
+                candles = self.dataset.series.get(
+                    (plan.settings.active_id, plan.settings.timeframe)
+                )
+        return ReplayChartResult(report, candles)
 
     def add_demo_plans(self) -> ReplayView:
         data = self.dataset

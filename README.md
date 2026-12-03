@@ -30,21 +30,22 @@ The **Orders** screen shows recorded status, broker ID, and results. Select an a
 
 Broker requests and the SQLite journal run in a background worker. The UI stays responsive during login, refresh, and submission. Closing the window cancels the current operation, closes the broker session, and preserves any uncertain order state. Run one interface per journal at a time.
 
-### Replay strategies offline
+### Replay a market on the candlestick chart
 
-Open **Plans → Add demo plans → Replay → Run replay** to run five sample plans in one batch without signing in. The bundled recording contains synthetic 1m and 5m bars and minute-boundary quotes for EURUSD-OTC, GBPUSD, USDJPY, AUDUSD, and USDCAD. Each plan starts with its own simulated account. Use **New plan** to choose the market, product, timeframe, expiry, and either Pullback or Trend Following, then run the saved plan on its own or with the other matching plans.
+Open **Plans → Replay**, select a market and either **Pullback** or **Trend Following**, and click **Run replay**. **IQ Option history** is selected when you connect. It loads up to 500 one-minute candles and plots the closed OHLC bars returned by the broker. Use **Play candles**, the timeline, or a decision row to move through the chart. Replay saves the result and its candles together.
 
-Replay evaluates only closed candles. Calibration bars warm up the strategy and results count within the selected evaluation interval. Coverage measures the proportion of scheduled candle closes in that interval that had enough contiguous data for the strategy. Entries and settlements use recorded quotes at the simulated entry and expiry timestamps. The optional candle proxy setting uses a bar's open for entry or close at expiry when an exact quote is absent and labels those settlements as estimated. Net P/L and drawdown use realized simulated settlements. View the per-bar decision log and saved version in **Replay**. Editing strategy or risk settings creates a new version while renaming a plan keeps its existing results.
+Broker Replay estimates fills using candle open/close prices and the currently advertised product settings. IQ Option's candle response does not contain historical payout or tick-level fill evidence. The bundled **Local recording** is synthetic and works without an account. **Open JSON** accepts another recording in the [bundled format](src/nsl_iqoption/data/replay-demo.json).
 
-**Open JSON** accepts local recordings in the [bundled fixture format](src/nsl_iqoption/data/replay-demo.json). Supply `source`, candle `series`, and product `instruments` with historical `windows` for payout, expiry, and cutoff. `quotes` maps active IDs to `[Unix seconds, price]` pairs in UTC. A recording with missing evidence can still run and report why it could not meet the criteria. The [Task 2 notes](.spec/spec_1/task_2.md) describe the strategy rules and test scope.
+### Run saved plans on IQ Option Practice
 
-### Observe live signals
+1. Select an IQ Option **Practice** balance, then use **Plans → New plan** to choose a broker market, strategy, timeframe, expiry, and stake.
+2. Choose **Run plans…**, select one or more plans with Shift or Command/Ctrl, and use **Review & Start Practice**. **Round limits** opens the optional account limits, including one submission per pair.
+3. Confirm the reviewed balance, products and limits. The worker subscribes to the selected plans and evaluates closed candles. Practice Auto uses fresh broker time, product eligibility, payout, original cutoff and shared exposure checks on every order.
+4. Pause individual plans, pause the round, or click **Stop Auto**. **Orders → Refresh selected status** reconciles an unresolved order. After settlement, **Run plans… → Export report…** compares the journal against broker history and saves a Markdown report.
 
-Connect to IQ Option and select an account balance. Open **Plans → Observe**, select one Replay-passed plan or **All Replay-passed plans**, and choose **Start Observe**. The current version of each plan needs a passing Replay. For demo recordings, a synthetic active ID is replaced only by a unique identical ticker and product from the connected account catalog, preserving the distinction between OTC and regular markets. Any market the account does not list is reported as unavailable.
+Replay and running plans are independent. The Watchlist is for browsing markets. Reopening the app leaves auto submissions paused. The desktop also starts with `.venv/bin/python -m nsl_iqoption.gui`.
 
-**Dashboard → Decision Log** shows **Would enter**, **Skip**, and **Wait** after a new closed broker candle is received. Select an event to inspect the source candles, strategy evidence, payout, original expiry and purchase cutoff, and the risk checks. Observe uses the account balance and orders visible in the local journal as read-only inputs and never prepares or transmits orders. The Dashboard watchlist shows the active Observe markets alongside any manually watched markets. Use **Pause selected** or **Pause all** in Plans. Disconnecting, changing the selected balance, or editing a plan's strategy/risk version pauses the affected runs. Runs and recent decisions are stored locally per account. The [Task 3 notes](.spec/spec_1/task_3.md) describe the test scope.
-
-You can also launch the desktop with `.venv/bin/python -m nsl_iqoption.gui`. Qt is an optional dependency; a terminal-only installation can use `pip install -e .` without the `gui` extra.
+The two-pair authenticated pilot is still pending. The first read-only preflight connected to Practice but the saved demo plans did not provide two eligible pairs. The report records a mismatch or insufficient evidence when history verification is incomplete. [Protocol evidence](docs/protocol.md#multi-pair-practice-auto) · [IQ Option terms](https://iqoption.com/en/terms-and-conditions)
 
 ## Terminal interface
 
@@ -112,15 +113,16 @@ async def inspect(identifier, password):
 ## Tests
 
 ```sh
-.venv/bin/python -m unittest discover -s tests -v
+.venv/bin/python tests/run_use_cases.py
 ```
 
-Tests use synthetic fixtures, an offscreen Qt GUI, and a local HTTP/WebSocket server. They never call IQ Option or place broker orders. Desktop tests are skipped if the optional Qt dependency is absent. They cover candle parsing and timeframe requests, indicator calculations, chart response routing/cancellation, independent expiry selection, password masking/clearing, per-product metadata, real-balance selection, canceled/confirmed reviews, expired windows, unknown-order handling, and access to the broker on its worker thread. Live acceptance requires checking authenticated balances and symbols against the normal client, then submitting one user-selected practice order and comparing its ID, fields, and settlement. No live order test runs implicitly.
+Tests use synthetic fixtures, temporary SQLite databases, an offscreen Qt GUI and a local HTTP/WebSocket broker. The runner exits nonzero for failures or skipped cases. Coverage includes login and saved credentials, Watchlist and charts, Manual orders, both strategies and chart playback across five Replay markets, and a Practice round with two open positions, shared exposure, stop races, and restart and reconciliation.
 
-To watch the automated Qt workflow on macOS, run this from the project directory. It opens a separate window with a fixture broker and temporary journal, adds five plans, runs Replay, starts Observe, opens a skip reason in the Decision Log, and pauses the runs. The test checks that no order intents or submissions were created.
+Use `--play` to watch the desktop use cases in a native Qt window, or add `-k practice_auto` to watch only the multi-pair Practice workflow.
 
 ```sh
-QT_QPA_PLATFORM=cocoa NSL_UI_STEP_MS=1200 .venv/bin/python -m unittest discover -s tests -p 'test_desktop.py' -k observe_five -v
+.venv/bin/python tests/run_use_cases.py --play --step-ms 650
+.venv/bin/python tests/run_use_cases.py --play -k practice_auto
 ```
 
 Initial expiration support is limited to metadata-listed 1–5 minute turbo durations and binary durations in 15-minute steps. Missing eligibility, currency precision, or expiration information blocks order preparation. Payouts use the product commission in broker initialization. Missing commissions may use an optional background lookup; unknown payouts do not delay eligibility or order preparation. The minimum order body was accepted for the verified practice Turbo order. Other accounts/products and real-money execution still require separate validation; extra quote/payout fields are not added speculatively.

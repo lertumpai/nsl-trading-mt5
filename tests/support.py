@@ -73,12 +73,15 @@ class FakeBroker:
         await ws.send_str(dumps({"name": name, "msg": msg, "request_id": request_id}))
 
     def position(self, order, broker_id="10001", *, closed=True):
+        body = order["msg"]["body"]
         return {
             "external_id": int(broker_id),
-            "user_balance_id": order["msg"]["body"]["user_balance_id"],
-            "instrument_type": "turbo-option"
-            if order["msg"]["body"]["option_type_id"] == 3
-            else "binary-option",
+            "user_balance_id": body["user_balance_id"],
+            "instrument_type": "turbo-option" if body["option_type_id"] == 3 else "binary-option",
+            "active_id": body["active_id"],
+            "direction": body["direction"],
+            "invest": body["price"],
+            "expiration_time": body["expired"] * 1000,
             "status": "closed" if closed else "open",
             "request_id": order["request_id"],
             "close_profit": "1.85",
@@ -179,6 +182,7 @@ class FakeBroker:
                         )
                     elif name == "binary-options.open-option":
                         self.orders.append(envelope)
+                        broker_id = 10000 + len(self.orders)
                         if self.order_action == "close":
                             await ws.close()
                         elif self.order_action == "reject":
@@ -207,15 +211,17 @@ class FakeBroker:
                         elif self.order_action == "malformed_ack":
                             await self.reply(ws, "option", {"id": "bad-identifier"}, rid)
                         elif self.order_action == "settle_first":
-                            await self.reply(ws, "position-changed", self.position(envelope), "")
-                            await self.reply(ws, "option", {"id": 10001}, rid)
+                            await self.reply(
+                                ws, "position-changed", self.position(envelope, str(broker_id)), ""
+                            )
+                            await self.reply(ws, "option", {"id": broker_id}, rid)
                         elif self.order_action == "late":
                             task = asyncio.create_task(self.delayed_ack(ws, rid))
                             self.tasks.add(task)
                             task.add_done_callback(self.tasks.discard)
                         else:
                             await self.reply(ws, "result", True, rid)
-                            await self.reply(ws, "option", {"id": 10001}, rid)
+                            await self.reply(ws, "option", {"id": broker_id}, rid)
         finally:
             self.sockets.discard(ws)
             self.disconnects += 1

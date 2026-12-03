@@ -1,7 +1,7 @@
 """Local candle, quote and product recordings for offline Replay."""
 
 import json
-from dataclasses import dataclass
+from dataclasses import asdict, dataclass, replace
 from decimal import Decimal
 from hashlib import sha256
 from importlib.resources import files
@@ -10,7 +10,7 @@ from pathlib import Path
 from .market_data import PriceKey, recorded_series
 from .models import CandleSeries, Product, Symbol
 from .plans import PlanSettings
-from .protocol import decimal, identifier
+from .protocol import decimal, dumps, identifier
 
 
 @dataclass(frozen=True)
@@ -46,6 +46,35 @@ class ReplayDataset:
     quotes: dict[str, dict[int, Decimal]]
     start: int
     end: int
+
+    @classmethod
+    def from_broker(cls, series: CandleSeries, symbol: Symbol) -> "ReplayDataset":
+        candles = tuple(candle for candle in series.candles if candle.end <= series.server_time)
+        if len(candles) < 2:
+            raise ValueError("IQ Option returned too few closed candles for Replay.")
+        sealed = replace(series, candles=candles)
+        # The broker returns candles, but supplies only current product metadata.
+        # Apply it as a simulation assumption over the recorded historical interval.
+        simulated = replace(
+            symbol,
+            enabled=True,
+            suspended=False,
+            schedule=((candles[0].start, candles[-1].end),),
+        )
+        market = MarketRecording(symbol.active_id, symbol.symbol, symbol.product, (simulated,))
+        digest = sha256(
+            dumps({"candles": asdict(sealed), "product": asdict(simulated)}).encode()
+        ).hexdigest()
+        return cls(
+            digest,
+            "IQ Option candles · current product settings assumed",
+            False,
+            {(series.active_id, series.timeframe): sealed},
+            (market,),
+            {},
+            candles[0].end,
+            candles[-1].end,
+        )
 
     @classmethod
     def load(cls, path: Path | None = None) -> "ReplayDataset":

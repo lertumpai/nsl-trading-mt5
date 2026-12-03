@@ -136,6 +136,20 @@ class OrderInput:
 
 
 @dataclass(frozen=True)
+class AutoOrigin:
+    round_id: str
+    plan_id: str
+    plan_version: int
+    signal_id: str
+    candle_close: int
+    received_at: float
+    decided_at: float
+    cutoff_at: int
+    replay_id: str
+    observe_id: str
+
+
+@dataclass(frozen=True)
 class Order:
     local_id: str
     user_id: str
@@ -157,6 +171,9 @@ class Order:
     gross_return: Decimal | None = None
     net_profit: Decimal | None = None
     error_code: str | None = None
+    auto: AutoOrigin | None = None
+    acknowledged_at: float | None = None
+    settled_at: float | None = None
 
 
 @dataclass
