@@ -13,7 +13,13 @@ from .credentials import CredentialStore, CredentialStoreError, SavedLogin
 from .errors import BrokerError
 from .gui_state import DesktopSnapshot, WatchRow
 from .market_data import MarketData, PriceKey
-from .models import AuthChallenge, Product, Session, SessionState
+from .models import AuthChallenge, Balance, Product, Session, SessionState
+from .observe import ObserveCriteria, Observer, ObserveStore, account_risk, resolve_market
+from .plan_store import PlanStore
+from .replay import ReplayStatus
+from .replay_data import ReplayDataset
+from .replay_workspace import ReplayRequest, ReplayWorkspace
+from .technical import history_length
 from .transport import WebSocketTransport
 from .watchlist import WatchItem, WatchStore
 
@@ -26,6 +32,8 @@ class BrokerWorker(QThread):
     completed = Signal(str, object, object)
     chart_updated = Signal(str, int, object, object)
     watchlist_updated = Signal(str, object)
+    replay_progress = Signal(int, str)
+    observe_updated = Signal(object)
 
     def __init__(
         self,
@@ -61,6 +69,9 @@ class BrokerWorker(QThread):
         self._market_data: MarketData | None = None
         self._changed_prices: set[PriceKey] = set()
         self._price_flush: asyncio.TimerHandle | None = None
+        self._replay_workspace: ReplayWorkspace | None = None
+        self._replay_task: asyncio.Task | None = None
+        self._observer: Observer | None = None
 
     @property
     def can_remember_login(self) -> bool:
@@ -80,6 +91,10 @@ class BrokerWorker(QThread):
         if self._stopping:
             payload.clear()
             return
+        if operation == "plans_replay_cancel":
+            if self._replay_task is not None:
+                self._replay_task.cancel()
+            return
         if operation == "chart":
             active_id = payload.get("active_id")
             self._chart_key = (active_id, payload["timeframe"]) if active_id is not None else None
@@ -96,10 +111,25 @@ class BrokerWorker(QThread):
 
     def _subscribe_prices(self) -> None:
         chart_keys = (self._chart_key,) if self._chart_key is not None else ()
+        observe_keys = tuple(item.price_key for item in self._observer.active.values())
+        observe_watch = tuple(item.price_key for item in self._observe_watch_items())
         self._market_data.subscribe(
-            (*chart_keys, *self._watch_prices),
+            (*chart_keys, *self._watch_prices, *observe_keys, *observe_watch),
             connected=self._client.state is SessionState.CONNECTED,
         )
+
+    async def _load_prices(self, active_id: str, timeframe: int):
+        depth = max(
+            (
+                history_length(item.plan.settings) + 1
+                for item in self._observer.active.values()
+                if item.price_key == (active_id, timeframe)
+            ),
+            default=120,
+        )
+        if depth > 120:
+            return await self._client.get_candles(active_id, timeframe, count=depth)
+        return await self._client.get_candles(active_id, timeframe)
 
     def _price_updated(self, key: PriceKey) -> None:
         self._changed_prices.add(key)
@@ -116,8 +146,12 @@ class BrokerWorker(QThread):
             series, error = self._market_data.cached(self._chart_key)
             if series is not None or error is not None:
                 self.chart_updated.emit(*self._chart_key, series, error)
-        if self._watch_user is not None and changed.intersection(self._watch_prices):
+        observe_watch = {item.price_key for item in self._observe_watch_items()}
+        if self._watch_user is not None and changed.intersection(
+            (*self._watch_prices, *observe_watch)
+        ):
             self.watchlist_updated.emit(self._watch_user, self._watch_rows(self._broker_time()))
+        self._observe_prices(changed)
 
     def _broker_time(self) -> float | None:
         if self._client.state is not SessionState.CONNECTED:
@@ -128,10 +162,81 @@ class BrokerWorker(QThread):
             return None
 
     def _watch_rows(self, server_time: float | None) -> tuple[WatchRow, ...]:
+        observing = {item.key: item for item in self._observe_watch_items()}
+        items = {item.key: item for item in self._watch_items}
+        items.update(observing)
         return tuple(
-            WatchRow(item, self._market_data.snapshot(item.price_key, server_time))
-            for item in self._watch_items
+            WatchRow(
+                item, self._market_data.snapshot(item.price_key, server_time), item.key in observing
+            )
+            for item in items.values()
         )
+
+    def _observe_watch_items(self) -> tuple[WatchItem, ...]:
+        return tuple(
+            WatchItem(item.run.active_id, Product(item.run.product), item.run.symbol)
+            for item in self._observer.active.values()
+        )
+
+    def _observe_balance(self) -> Balance | None:
+        client = self._client
+        if client.state is SessionState.CONNECTED and client.user_id:
+            return next((b for b in client.balances if b.id == client.selected_balance_id), None)
+        return None
+
+    def _sync_observe(self) -> Balance | None:
+        balance = self._observe_balance()
+        scope = (self._client.user_id, balance.id) if balance else None
+        if self._observer.sync(scope):
+            self._subscribe_prices()
+            self._publish_observe()
+        return balance
+
+    def _publish_observe(self, *, samples=(), notice: str = "") -> None:
+        self.observe_updated.emit(
+            self._observer.view(self._client.user_id, samples=samples, notice=notice)
+        )
+
+    def _observe_prices(self, changed: set[PriceKey]) -> None:
+        if not any(item.price_key in changed for item in self._observer.active.values()):
+            return
+        balance = self._sync_observe()
+        if balance is None:
+            return
+        observer = self._observer
+        now = self._broker_time()
+        catalog = self._client.cached_symbols()
+        markets = (
+            {(s.active_id, s.product, s.symbol): s for s in catalog.symbols} if catalog else {}
+        )
+        notified = False
+        samples = []
+        orders = None
+
+        def read_risk(market):
+            nonlocal orders
+            if orders is None:
+                orders = tuple(self._client.list_orders())
+            return account_risk(balance, orders, market, now)
+
+        for item in observer.active.values():
+            if item.price_key not in changed:
+                continue
+            price = self._market_data.snapshot(item.price_key, now)
+            market = markets.get((item.run.active_id, item.run.product, item.run.symbol))
+            saved, sample = observer.price(
+                item,
+                price,
+                market,
+                lambda m=market: read_risk(m),
+                now,
+                catalog_stale=catalog is None or catalog.stale,
+            )
+            notified |= saved
+            if sample:
+                samples.append(sample)
+        if notified:
+            self._publish_observe(samples=samples)
 
     def shutdown(self) -> None:
         self._stopping = True
@@ -174,8 +279,9 @@ class BrokerWorker(QThread):
             if self._stopping:
                 return
             self._watch_store = WatchStore(self._journal_path)
+            self._observer = Observer(ObserveStore(self._journal_path))
             self._market_data = MarketData(
-                self._client.get_candles,
+                self._load_prices,
                 self._price_updated,
                 stream=getattr(self._client, "listen_candles", None),
                 request_timeout=self._timeout,
@@ -223,6 +329,15 @@ class BrokerWorker(QThread):
             if poll is not None:
                 poll.cancel()
                 await asyncio.gather(poll, return_exceptions=True)
+            if self._replay_task is not None and not self._replay_task.done():
+                if not self._replay_task.cancelling():
+                    self._replay_task.cancel()
+                await asyncio.gather(self._replay_task, return_exceptions=True)
+            if self._replay_workspace is not None:
+                self._replay_workspace.store.close()
+            if self._observer is not None:
+                self._observer.pause(None, "App closed")
+                self._observer.store.close()
             if self._market_data is not None:
                 await self._market_data.close()
             if self._watch_store is not None:
@@ -231,6 +346,10 @@ class BrokerWorker(QThread):
 
     async def _perform(self, operation: str, payload: dict) -> object:
         client = self._client
+        if operation.startswith("plans_"):
+            return await self._plans_operation(operation, payload)
+        if operation.startswith("observe_"):
+            return await self._observe_operation(operation, payload)
         if operation == "login":
             login = SavedLogin(payload.pop("identifier"), payload.pop("secret"))
             return await self._sign_in(login, remember=payload.get("remember"))
@@ -239,6 +358,9 @@ class BrokerWorker(QThread):
         if operation == "forget_login":
             return await self._forget_keychain_login()
         if operation == "logout":
+            if self._observer.pause(None, "Logged out"):
+                self._subscribe_prices()
+                self._publish_observe()
             return await client.logout()
         if operation == "symbols":
             return await client.list_symbols(refresh=True)
@@ -259,6 +381,120 @@ class BrokerWorker(QThread):
         if operation in ("watch_add", "watch_remove"):
             return self._change_watch(operation, payload)
         raise BrokerError("INVALID_INPUT", "Unknown desktop operation.")
+
+    async def _plans_operation(self, operation: str, payload: dict) -> object:
+        try:
+            workspace = await self._workspace()
+            if operation == "plans_open":
+                return workspace.view()
+            if operation == "plans_dataset":
+                return await workspace.load(payload["path"])
+            if operation == "plans_save":
+                view = workspace.save_plan(**payload)
+                active = self._observer.active.get(view.saved_plan_id)
+                if active is not None and any(
+                    p.plan_id == view.saved_plan_id and p.version != active.plan.version
+                    for p in view.plans
+                ):
+                    self._observer.pause(view.saved_plan_id, "Plan version changed")
+                    self._publish_observe()
+                return view
+            if operation == "plans_demo":
+                return workspace.add_demo_plans()
+            if operation == "plans_report":
+                return workspace.store.read_run(payload["run_id"])
+            if operation == "plans_replay_start":
+                if self._replay_task is not None and not self._replay_task.done():
+                    raise ValueError("A replay is already running.")
+                request = payload["request"]
+                self._replay_task = asyncio.create_task(self._run_replay(request))
+                return None
+        except (OSError, ValueError, KeyError, TypeError) as error:
+            message = (
+                str(error)
+                if isinstance(error, ValueError)
+                else "Could not read the recording or plan."
+            )
+            raise BrokerError("REPLAY_INPUT", message) from None
+        raise BrokerError("INVALID_INPUT", "Unknown plans operation.")
+
+    async def _workspace(self) -> ReplayWorkspace:
+        if self._replay_workspace is None:
+            dataset = await asyncio.to_thread(ReplayDataset.load)
+            self._replay_workspace = ReplayWorkspace(PlanStore(self._journal_path), dataset)
+        return self._replay_workspace
+
+    async def _observe_operation(self, operation: str, payload: dict) -> object:
+        if operation == "observe_detail":
+            try:
+                signal_id = payload["signal_id"]
+                return signal_id, self._observer.store.detail(self._client.user_id, signal_id)
+            except ValueError as error:
+                raise BrokerError("OBSERVE_INPUT", str(error)) from None
+        if operation == "observe_pause":
+            self._observer.pause(payload["plan_id"], "Paused by user")
+            self._publish_observe(notice="Observe paused.")
+            return None
+        if operation != "observe_start":
+            raise BrokerError("INVALID_INPUT", "Unknown Observe operation.")
+
+        workspace = await self._workspace()
+        now = self._broker_time()
+        catalog = self._client.cached_symbols()
+        if self._sync_observe() is None:
+            raise BrokerError(
+                "OBSERVE_ACCOUNT", "Connect to IQ Option and select an account balance."
+            )
+        if now is None or catalog is None or catalog.stale:
+            raise BrokerError("OBSERVE_CATALOG", "Refresh Markets and wait for fresh broker time.")
+        selected, criteria = payload["plan_ids"], payload["criteria"]
+        if not selected or not isinstance(criteria, ObserveCriteria):
+            raise BrokerError("OBSERVE_INPUT", "Select saved plans and Observe criteria.")
+        plans = {plan.plan_id: plan for plan in workspace.store.plans()}
+        reports = {}
+        for report in workspace.store.recent_runs():
+            if report.status is ReplayStatus.PASSED:
+                reports.setdefault((report.plan_id, report.plan_version), report)
+        started, skipped = 0, []
+        for identifier in dict.fromkeys(selected):
+            plan = plans.get(identifier)
+            replay = reports.get((plan.plan_id, plan.version)) if plan else None
+            if not plan or not replay:
+                skipped.append(
+                    f"{plan.name if plan else 'Unknown plan'}: current version needs a passed Replay."
+                )
+                continue
+            market = resolve_market(plan, replay, catalog.symbols)
+            if market is None:
+                skipped.append(f"{plan.name}: no matching symbol and product in this account.")
+                continue
+            if self._observer.start(plan, replay, market, criteria, now):
+                started += 1
+            else:
+                skipped.append(f"{plan.name}: this market and product are already being observed.")
+        if not started:
+            raise BrokerError("OBSERVE_INPUT", " ".join(skipped))
+        self._publish_observe(
+            notice=f"Started Observe for {started} plan(s). {' '.join(skipped)}".strip()
+        )
+        return started
+
+    async def _run_replay(self, request: ReplayRequest) -> None:
+        workspace = self._replay_workspace
+        try:
+            plans = workspace.replay_targets(request)
+            view = await workspace.replay(plans, request, self.replay_progress.emit)
+        except asyncio.CancelledError:
+            self.completed.emit("plans_replay_done", workspace.view(), None)
+        except ValueError as error:
+            self.completed.emit("plans_replay_done", workspace.view(), ("REPLAY_INPUT", str(error)))
+        except Exception as error:  # noqa: BLE001 - Sanitize errors crossing into the UI.
+            log.error("Replay failed: type=%s", type(error).__name__)
+            self.completed.emit(
+                "plans_replay_done", None, ("REPLAY_FAILED", "Could not complete the replay.")
+            )
+        else:
+            self.completed.emit("plans_replay_done", view, None)
 
     async def _sign_in(
         self, login: SavedLogin, *, remember: bool | None
@@ -327,7 +563,8 @@ class BrokerWorker(QThread):
         client = self._client
         catalog = client.cached_symbols()
         symbols = catalog.symbols if catalog else ()
-        if self._watch_user != client.user_id:
+        user_changed = self._watch_user != client.user_id
+        if user_changed:
             self._watch_user = client.user_id
             self._watch_items = self._watch_store.list(client.user_id) if client.user_id else ()
             self._market_data.subscribe((), connected=False)
@@ -337,8 +574,11 @@ class BrokerWorker(QThread):
         self._watch_prices = tuple(
             item.price_key for item in self._watch_items if item.key in listed
         )
+        self._sync_observe()
         self._subscribe_prices()
         server_time = self._broker_time()
+        if user_changed:
+            self._publish_observe()
         self.snapshot.emit(
             DesktopSnapshot(
                 state=client.state,

@@ -14,6 +14,7 @@ from .watchlist import WatchItem
 class WatchRow:
     item: WatchItem
     price: MarketSnapshot
+    observing: bool = False
 
 
 @dataclass(frozen=True)

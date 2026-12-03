@@ -1,0 +1,156 @@
+"""Local plan versions and replay results kept alongside the desktop journal."""
+
+import sqlite3
+from dataclasses import asdict
+from decimal import Decimal
+from pathlib import Path
+from uuid import uuid4
+
+from .models import Product
+from .plans import PlanSettings, RiskLimits, Strategy, StrategyParameters, TradePlan
+from .protocol import dumps, loads
+from .replay import (
+    ReplayCriteria,
+    ReplayEvent,
+    ReplayMetrics,
+    ReplayReport,
+    ReplayStatus,
+    ReplayWindow,
+)
+
+
+class PlanStore:
+    def __init__(self, path: Path):
+        path.parent.mkdir(parents=True, exist_ok=True)
+        self._db = sqlite3.connect(path, timeout=10)
+        self._db.execute("PRAGMA foreign_keys=ON")
+        self._db.executescript("""
+            CREATE TABLE IF NOT EXISTS trade_plans (
+                id TEXT PRIMARY KEY, name TEXT NOT NULL, version INTEGER NOT NULL
+            );
+            CREATE TABLE IF NOT EXISTS trade_plan_versions (
+                plan_id TEXT NOT NULL REFERENCES trade_plans(id), version INTEGER NOT NULL,
+                settings TEXT NOT NULL, PRIMARY KEY (plan_id, version)
+            );
+            CREATE TABLE IF NOT EXISTS replay_runs (
+                id TEXT PRIMARY KEY, plan_id TEXT NOT NULL, version INTEGER NOT NULL,
+                summary TEXT NOT NULL, events TEXT NOT NULL,
+                FOREIGN KEY (plan_id, version) REFERENCES trade_plan_versions(plan_id, version)
+            );
+        """)
+
+    def plans(self) -> tuple[TradePlan, ...]:
+        rows = self._db.execute("""
+            SELECT p.id, p.name, p.version, v.settings FROM trade_plans p
+            JOIN trade_plan_versions v ON p.id=v.plan_id AND p.version=v.version
+            ORDER BY p.rowid
+        """)
+        return tuple(
+            TradePlan(plan_id, name, version, _settings(settings))
+            for plan_id, name, version, settings in rows
+        )
+
+    def save_plan(
+        self,
+        name: str,
+        settings: PlanSettings,
+        *,
+        plan_id: str | None = None,
+        expected_version: int | None = None,
+    ) -> TradePlan:
+        name = name.strip()
+        if not name or len(name) > 80:
+            raise ValueError("Enter a plan name of 1–80 characters.")
+        plan_id = plan_id or uuid4().hex
+        with self._db:
+            self._db.execute("BEGIN IMMEDIATE")
+            row = self._db.execute(
+                """
+                SELECT p.version, v.settings FROM trade_plans p JOIN trade_plan_versions v
+                    ON p.id=v.plan_id AND p.version=v.version WHERE p.id=?
+            """,
+                (plan_id,),
+            ).fetchone()
+            if row is None:
+                if expected_version is not None:
+                    raise ValueError("The plan no longer exists. Refresh the list.")
+                version = 1
+                self._db.execute(
+                    "INSERT INTO trade_plans VALUES (?, ?, ?)", (plan_id, name, version)
+                )
+                self._add_version(plan_id, version, settings)
+            else:
+                version, old_settings = row
+                if version != expected_version:
+                    raise ValueError(
+                        "The plan has been updated. Select its current version and retry."
+                    )
+                if settings != _settings(old_settings):
+                    version += 1
+                    self._add_version(plan_id, version, settings)
+                self._db.execute(
+                    "UPDATE trade_plans SET name=?, version=? WHERE id=?", (name, version, plan_id)
+                )
+        return TradePlan(plan_id, name, version, settings)
+
+    def _add_version(self, plan_id: str, version: int, settings: PlanSettings) -> None:
+        self._db.execute(
+            "INSERT INTO trade_plan_versions VALUES (?, ?, ?)",
+            (plan_id, version, dumps(asdict(settings))),
+        )
+
+    def save_run(self, report: ReplayReport) -> None:
+        values = asdict(report)
+        events = values.pop("events")
+        with self._db:
+            self._db.execute(
+                "INSERT INTO replay_runs VALUES (?, ?, ?, ?, ?)",
+                (report.run_id, report.plan_id, report.plan_version, dumps(values), dumps(events)),
+            )
+
+    def recent_runs(self) -> tuple[ReplayReport, ...]:
+        rows = self._db.execute("SELECT summary FROM replay_runs ORDER BY rowid DESC")
+        return tuple(_report(raw) for (raw,) in rows)
+
+    def read_run(self, run_id: str) -> ReplayReport:
+        row = self._db.execute(
+            "SELECT summary, events FROM replay_runs WHERE id=?", (run_id,)
+        ).fetchone()
+        if row is None:
+            raise ValueError("The saved replay was not found.")
+        summary, raw_events = row
+        events = tuple(
+            ReplayEvent(**_decimals(event, "payout", "pnl")) for event in loads(raw_events)
+        )
+        return _report(summary, events)
+
+    def close(self) -> None:
+        self._db.close()
+
+
+def _decimals(values: dict, *keys: str) -> dict:
+    return {**values, **{key: Decimal(values[key]) for key in keys if values[key] is not None}}
+
+
+def _settings(raw: str) -> PlanSettings:
+    data = loads(raw)
+    data["product"] = Product(data["product"])
+    data["strategy"] = Strategy(data["strategy"])
+    data["parameters"] = StrategyParameters(**_decimals(data["parameters"], "trend_bps"))
+    data["risk"] = RiskLimits(
+        **_decimals(data["risk"], "stake", "minimum_payout", "max_exposure", "daily_loss")
+    )
+    return PlanSettings(**data)
+
+
+def _report(raw: str, events: tuple[ReplayEvent, ...] = ()) -> ReplayReport:
+    data = loads(raw)
+    data["status"] = ReplayStatus(data["status"])
+    data["window"] = ReplayWindow(**data["window"])
+    data["criteria"] = ReplayCriteria(
+        **_decimals(
+            data["criteria"], "starting_funds", "min_coverage", "min_net_pnl", "max_drawdown"
+        )
+    )
+    data["metrics"] = ReplayMetrics(**_decimals(data["metrics"], "coverage", "net_pnl", "drawdown"))
+    return ReplayReport(**data, events=events)

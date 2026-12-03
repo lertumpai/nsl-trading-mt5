@@ -39,6 +39,8 @@ class MarketSnapshot:
     closed_candles: tuple[Candle, ...] = ()
     received_at: float | None = None
     streaming: bool = False
+    confirmed_monotonic: float | None = None
+    has_gap: bool = False
 
 
 @dataclass(frozen=True)
@@ -54,24 +56,7 @@ class RecordedCandleSource:
     def __init__(self, path: Path):
         data = json.loads(path.read_text(encoding="utf-8"), parse_float=Decimal)
         self.name = data["source"]
-        self._series: dict[PriceKey, CandleSeries] = {}
-        for record in data["series"]:
-            active_id = identifier(record["active_id"])
-            timeframe = record["timeframe"]
-            sampled_at = float(record["server_time"])
-            key = (active_id, timeframe)
-            if (
-                type(timeframe) is not int
-                or timeframe not in dict(CHART_TIMEFRAMES).values()
-                or not math.isfinite(sampled_at)
-                or sampled_at <= 0
-                or key in self._series
-            ):
-                raise ValueError("Invalid or repeated candle window in recording.")
-            candles = parse_candles(record, timeframe)
-            if any(candle.start > sampled_at for candle in candles):
-                raise ValueError("Candle starts after its recorded broker time.")
-            self._series[key] = CandleSeries(active_id, timeframe, candles, sampled_at)
+        self._series = recorded_series(data)
 
     async def __call__(self, active_id: str, timeframe: int) -> CandleSeries:
         try:
@@ -103,7 +88,7 @@ class MarketData:
         self._limit = asyncio.Semaphore(max_requests)
         self._tasks: dict[PriceKey, asyncio.Task] = {}
         self._wanted: dict[PriceKey, None] = {}
-        self._cache: dict[PriceKey, tuple[CandleSeries, float]] = {}
+        self._cache: dict[PriceKey, tuple[CandleSeries, float, float]] = {}
         self._live: dict[PriceKey, LiveCandle] = {}
         self._errors: dict[PriceKey, PriceError] = {}
 
@@ -165,7 +150,7 @@ class MarketData:
 
     def _display(self, key: PriceKey) -> tuple[CandleSeries | None, float | None, bool]:
         entry = self._cache.get(key)
-        series, received_at = entry if entry else (None, None)
+        series, received_at, _ = entry if entry else (None, None, None)
         live = self._live.get(key)
         if live is None:
             return series, received_at, False
@@ -214,7 +199,14 @@ class MarketData:
                 "Waiting for a newer price after the stream went quiet.",
             )
         return MarketSnapshot(
-            status, reason, series, tuple(reversed(contiguous)), received_at, streaming
+            status,
+            reason,
+            series,
+            tuple(reversed(contiguous)),
+            received_at,
+            streaming,
+            entry[2] if entry else None,
+            has_gap,
         )
 
     def _status(
@@ -267,7 +259,7 @@ class MarketData:
             if key not in self._wanted or asyncio.current_task().cancelling():
                 return
             if series is not None:
-                self._cache[key] = (series, time())
+                self._cache[key] = (series, time(), monotonic())
                 self._errors.pop(key, None)
             else:
                 self._errors[key] = error
@@ -280,3 +272,25 @@ class MarketData:
         self.subscribe((), connected=False)
         if self._tasks:
             await asyncio.gather(*self._tasks.values(), return_exceptions=True)
+
+
+def recorded_series(data: dict) -> dict[PriceKey, CandleSeries]:
+    series = {}
+    for record in data["series"]:
+        active_id = identifier(record["active_id"])
+        timeframe = record["timeframe"]
+        sampled_at = float(record["server_time"])
+        key = (active_id, timeframe)
+        if (
+            type(timeframe) is not int
+            or timeframe not in dict(CHART_TIMEFRAMES).values()
+            or not math.isfinite(sampled_at)
+            or sampled_at <= 0
+            or key in series
+        ):
+            raise ValueError("Invalid or repeated candle window in recording.")
+        candles = parse_candles(record, timeframe)
+        if any(candle.start > sampled_at for candle in candles):
+            raise ValueError("Candle starts after its recorded broker time.")
+        series[key] = CandleSeries(active_id, timeframe, candles, sampled_at)
+    return series

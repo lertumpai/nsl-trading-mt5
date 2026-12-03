@@ -23,6 +23,9 @@ nsl-iqoption-gui = "nsl_iqoption.gui:main"
 [tool.setuptools.packages.find]
 where = ["src"]
 
+[tool.setuptools.package-data]
+nsl_iqoption = ["data/replay-demo.json"]
+
 [tool.ruff]
 line-length = 100
 target-version = "py311"

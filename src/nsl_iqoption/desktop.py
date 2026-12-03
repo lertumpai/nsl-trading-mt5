@@ -22,12 +22,15 @@ from PySide6.QtWidgets import (
     QSizePolicy,
     QStackedWidget,
     QTableWidgetItem,
+    QTabWidget,
     QVBoxLayout,
     QWidget,
 )
 
 from .errors import BrokerError
 from .gui_chart import PriceChart
+from .gui_observe import DecisionLog
+from .gui_plans import PlansPage
 from .gui_state import DesktopSnapshot, expiration_choices, ticket_input
 from .gui_watchlist import WatchlistPanel
 from .gui_widgets import (
@@ -46,6 +49,7 @@ from .models import CHART_TIMEFRAMES, AuthChallenge, Order, OrderState, SessionS
 from .protocol import expiration_for
 
 DASHBOARD_PAGE = 3
+PLANS_PAGE = 4
 
 
 class TradingWindow(QMainWindow):
@@ -108,7 +112,8 @@ class TradingWindow(QMainWindow):
         self.navigation = {}
         nav_group = QButtonGroup(self)
         for index, title in (
-            (DASHBOARD_PAGE, "Dashboard"), (0, "Markets"), (1, "Orders"), (2, "Account")
+            (DASHBOARD_PAGE, "Dashboard"), (0, "Markets"), (PLANS_PAGE, "Plans"),
+            (1, "Orders"), (2, "Account"),
         ):
             nav = button(title)
             nav.setObjectName("nav")
@@ -152,6 +157,9 @@ class TradingWindow(QMainWindow):
         self.pages.addWidget(self._orders_page())
         self.pages.addWidget(self._account_page())
         self.pages.addWidget(self._dashboard_page())
+        self.plans_page = PlansPage(self.worker)
+        self.plans_page.observe.started.connect(self._show_decisions)
+        self.pages.addWidget(self.plans_page)
         body.addWidget(self.pages, 1)
         footer = QHBoxLayout()
         self.activity = label("Ready when you are.", "small")
@@ -336,6 +344,7 @@ class TradingWindow(QMainWindow):
         return page
 
     def _dashboard_page(self) -> QWidget:
+        self.dashboard_tabs = QTabWidget()
         scroll = QScrollArea()
         scroll.setFrameShape(QFrame.Shape.NoFrame)
         scroll.setWidgetResizable(True)
@@ -350,7 +359,15 @@ class TradingWindow(QMainWindow):
         self.watchlist.remove_button.clicked.connect(lambda: self._change_watch(add=False))
         self.watchlist.selection_changed.connect(self._select_watch)
         self._dashboard_layout.addWidget(self.watchlist)
-        return scroll
+        self.dashboard_tabs.addTab(scroll, "Watchlist")
+        self.decisions = DecisionLog(self.worker)
+        self.dashboard_tabs.addTab(self.decisions, "Decision Log")
+        self.dashboard_tabs.currentChanged.connect(self._sync_chart)
+        return self.dashboard_tabs
+
+    def _show_decisions(self) -> None:
+        self._navigate(DASHBOARD_PAGE)
+        self.dashboard_tabs.setCurrentWidget(self.decisions)
 
     def _change_watch(self, *, add: bool) -> None:
         item = self._selected_symbol() if add else self.watchlist.selected()
@@ -447,7 +464,7 @@ class TradingWindow(QMainWindow):
         selection = None
         if page == 0:
             selection = self._selected_symbol()
-        elif page == DASHBOARD_PAGE:
+        elif page == DASHBOARD_PAGE and self.dashboard_tabs.currentIndex() == 0:
             selection = self.watchlist.selected()
         title = next(title for title, value in CHART_TIMEFRAMES if value == self._timeframe)
         self.chart_title.setText(f"{selection.symbol} · {title}" if selection else "Price chart")
@@ -627,6 +644,7 @@ class TradingWindow(QMainWindow):
     def _navigate(self, page: int) -> None:
         self.pages.setCurrentIndex(page)
         self.navigation[page].setChecked(True)
+        self.notice.setVisible(page != PLANS_PAGE)
         if page == DASHBOARD_PAGE and self._dashboard_layout.indexOf(self._chart_frame) < 0:
             self._chart_toolbar.setDirection(QBoxLayout.Direction.LeftToRight)
             self._dashboard_layout.addWidget(self._chart_frame, 1)
@@ -635,11 +653,14 @@ class TradingWindow(QMainWindow):
             self._chart_toolbar.setDirection(QBoxLayout.Direction.TopToBottom)
             self._market_panels.insertWidget(1, self._chart_frame, 1)
             self._chart_frame.show()
+        if page == PLANS_PAGE and self._ready:
+            self.plans_page.open()
         titles = (
             ("Markets", "Browse instruments and review manual orders."),
             ("Orders", "Broker status and recorded outcomes."),
             ("Account", "Manage your IQ Option connection."),
             ("Dashboard", "Follow watched markets and inspect their price history."),
+            ("Plans", "Set strategy rules and test them against local recordings."),
         )
         self.heading.setText(titles[page][0])
         self.subtitle.setText(titles[page][1])
@@ -679,6 +700,8 @@ class TradingWindow(QMainWindow):
         self._ready = True
         self._controls()
         self._sync_chart()
+        if self.pages.currentIndex() == PLANS_PAGE:
+            self.plans_page.open()
         if self.worker.can_remember_login and not self._checked_saved_login:
             self._checked_saved_login = True
             self._request("login_saved")
@@ -1197,6 +1220,8 @@ class TradingWindow(QMainWindow):
 
     @Slot(str, object, object)
     def _completed(self, operation: str, value: object, error: object) -> None:
+        if operation.startswith(("plans_", "observe_")):
+            return
         self._busy = False
         self.activity.setText("Ready.")
         self._controls()

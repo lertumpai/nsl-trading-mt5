@@ -39,7 +39,7 @@ class WatchlistPanel(QFrame):
         layout.addWidget(self.empty)
         price_heading = f"PRICE · {WATCH_TIMEFRAME // 60}m"
         self.table = table(
-            ["SYMBOL", "PRODUCT", price_heading, "UPDATED", "MARKET", "PAYOUT", "EXPIRY", "FEED"]
+            ["SYMBOL", "PRODUCT", price_heading, "UPDATED", "MARKET", "PAYOUT", "EXPIRY", "MODE", "FEED"]
         )
         self.table.setAccessibleName("Watched markets and feed status")
         self.table.horizontalHeader().setSectionResizeMode(QHeaderView.ResizeMode.Stretch)
@@ -88,6 +88,7 @@ class WatchlistPanel(QFrame):
                 market_status,
                 f"{payout}%" if payout is not None else "—",
                 ", ".join(f"{value}m" for value in minutes) or "—",
+                "Observe" if row.observing else "—",
                 status,
             )
             display_rows.append((item, values, reason))
