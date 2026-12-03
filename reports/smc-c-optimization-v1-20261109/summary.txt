@@ -1,0 +1,15 @@
+SMC C optimization — smc-c-risk-normalized-optimization-1.0.0
+Period (Asia/Bangkok): 2025-07-03 05:05 to 2026-11-09 21:50
+Same input candles; 12 predefined configurations; original baseline exactly reproduced.
+Objective: equal-cash-risk R; points assume equal lot sizes.
+Baseline: 148 closed trades, 18169.0 points, -9.4278R
+Largest winner: C-00673, 18627.0 points, +2.0003R
+Baseline after diagnostic removal of that winner: -458.0 points
+All 12 candidates: 0 positive full-period R.
+Selected on training only: R20-H24-london_newyork
+Training / validation / final chronological test: +1.2838R / -5.2232R / -3.4662R
+Validation gate passed: False
+Model selected before validation and test metrics; no runner-up selected after failure.
+COSTS: modeled spread and slippage included; commission, swap and latency excluded.
+LIMITS: this history was previously inspected. Retrospective split is not a pristine holdout or live forward test.
+Reference on backtest overfitting: https://www.davidhbailey.com/dhbpapers/backtest-prob.pdf
