@@ -1068,7 +1068,7 @@ class WatchlistDesktopTests(unittest.TestCase):
         self.wait_for(lambda: page.targets.count() == 1)
         self.assertEqual(
             tuple(page.tabs.tabText(i) for i in range(page.tabs.count())),
-            ("Plans", "Replay", "5m Backtest"),
+            ("Plans", "Replay", "Backtest"),
         )
         page.tabs.setCurrentIndex(1)
         self.assertEqual(page.plan_table.rowCount(), 0)

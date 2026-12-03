@@ -76,26 +76,30 @@ class USOpenSession:
     fx: bool
 
     @classmethod
-    def for_date(cls, day: date, symbol: str) -> "USOpenSession":
-        sessions = cls.between(day, day, symbol)
+    def for_date(cls, day: date, symbol: str, *, hours: int = 2) -> "USOpenSession":
+        sessions = cls.between(day, day, symbol, hours=hours)
         if not sessions:
             raise ValueError("Select a trading day in New York for this symbol.")
         return sessions[0][1]
 
     @classmethod
     def between(
-        cls, start: date, end: date, symbol: str
+        cls, start: date, end: date, symbol: str, *, hours: int = 2
     ) -> tuple[tuple[date, "USOpenSession"], ...]:
         if end < start:
             raise ValueError("Choose an end date on or after the start date.")
+        if hours not in (2, 3):
+            raise ValueError("Choose a US Open window of two or three hours.")
         fx = _is_fx(symbol)
         if not fx and (start.year not in _NYSE_CLOSED or end.year not in _NYSE_CLOSED):
             raise ValueError("The US equities calendar currently covers 2026–2028.")
         days = (start + timedelta(days=offset) for offset in range((end - start).days + 1))
-        return tuple((day, cls._for_trading_day(day, fx)) for day in days if _trading_day(day, fx))
+        return tuple(
+            (day, cls._for_trading_day(day, fx, hours)) for day in days if _trading_day(day, fx)
+        )
 
     @classmethod
-    def _for_trading_day(cls, day: date, fx: bool) -> "USOpenSession":
+    def _for_trading_day(cls, day: date, fx: bool, hours: int) -> "USOpenSession":
         first_date = date(min(_NYSE_CLOSED), 1, 1)
         prior = day - timedelta(days=1)
         while (fx or prior >= first_date) and not _trading_day(prior, fx):
@@ -106,7 +110,7 @@ class USOpenSession:
             early = not fx and prior.strftime("%m-%d") in _NYSE_EARLY_CLOSE[prior.year]
             warmup_end = _at(prior, 13 if early else 16, 0)
             warmup_start = warmup_end - 15 * FRAME
-        return cls(start, _at(day, 11, 30), warmup_start, warmup_end, fx)
+        return cls(start, _at(day, 9 + hours, 30), warmup_start, warmup_end, fx)
 
     @property
     def range_end(self) -> int:

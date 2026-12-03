@@ -40,11 +40,17 @@ Broker Replay estimates fills using candle open/close prices and the currently a
 
 ### Backtest the US Open 5-minute plan
 
-Open **Plans → 5m Backtest**, enter the FX symbols in priority order and set the New York dates. Use IQ Option history while connected, or open one or more recording JSON files. The input needs a non-OTC Turbo instrument and closed 300-second candles for each symbol. Optional exact quotes and `news_events` use Unix seconds. Run the backtest, then export the Markdown report and its decision and daily coverage CSVs.
+Open **Plans → Backtest**, enter the FX symbols in priority order and set the New York dates. Use IQ Option history while connected, or open one or more recording JSON files. The input needs regular Turbo instruments with closed candles at the plan's interval. Optional exact quotes and `news_events` use Unix seconds. Run the backtest, then export the Markdown report and its decision and daily coverage CSVs.
 
 The [US Open trading plan](docs/us-open-5m-plan.md) uses Bollinger Bands + RSI, a shared three-symbol risk budget and a simulated 300-second contract at 85% payout. The [January–November 2026 report](reports/us-open-5m-2026-jan-nov.md) shows the assumptions, data sources and late-period results.
 
 Choose **Martingale · recover losses + $1** and enter the starting bankroll to test the same signals with $1 base stakes and payout-adjusted recovery stakes. The terminal equivalents are `--martingale --bankroll 200`. The [Martingale plan](docs/us-open-5m-martingale-plan.md) specifies the rounding and loss tracking, and the [year-to-date report](reports/us-open-5m-martingale-2026-ytd.md) records the largest stake, drawdown and decisions.
+
+Choose **1m Watch · 5 pairs · Martingale** or run the terminal backtest with `--watch` and five 60-second recordings. The plan ranks CALL and PUT on EURUSD, GBPUSD, USDJPY, USDCHF and USDCAD each minute and simulates the highest-ranked choice. The [1m Watch report](reports/us-open-1m-watch5-martingale-2026-ytd.md) includes the entry rules, return and portfolio stop. The decision CSV records all five estimates for each ranked minute.
+
+The Watch controls default to a 55% estimated win chance and three recovery steps after the $1 base stake. Use `--watch --min-win-percent 55 --max-recovery-steps 3` in the terminal for the same settings. The replay resets the next stake to $1 after a loss on the last recovery step. See the [capped Watch backtest](reports/us-open-1m-watch5-55-cap3-2026-ytd.md).
+
+For an entry on every ready minute, select **Every candle** and a two-hour or three-hour US Open window. The sizing fields accept the bankroll, assumed payout and number of recovery steps, and show the cash needed to place the last recovery stake. To reproduce the [nine-recovery-step comparison](reports/us-open-1m-watch5-every-candle-9-recovery-2026-ytd.md), pass `--every-bar --session-hours 2 --compare-session-hours 3 --bankroll 2189.96 --max-recovery-steps 9` with five one-minute recordings that cover the three-hour window and its 80-minute warm-up.
 
 Run both sets of saved recordings with the terminal command below. The comparison uses IQ Option candles alone.
 

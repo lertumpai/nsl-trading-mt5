@@ -42,8 +42,16 @@ from .opening_range import EXPIRY_MINUTES, FRAME, NEW_YORK, OpeningRangeStrategy
 from .plans import PlanSettings, RiskLimits, Strategy, StrategyParameters, TradePlan
 from .replay import ReplayReport
 from .replay_workspace import RecordingMarket, ReplayChartResult, ReplaySelection, ReplayView
-from .turbo_backtest import DEFAULT_SYMBOLS, STARTING_FUNDS, BacktestReport, BacktestRequest
+from .turbo_backtest import (
+    DEFAULT_SYMBOLS,
+    PAYOUT,
+    STARTING_FUNDS,
+    BacktestReport,
+    BacktestRequest,
+    capital_after_losses,
+)
 from .turbo_report import render_report, write_report
+from .watch_rank import WATCH_SYMBOLS
 
 UTC = QTimeZone.utc()
 BANGKOK = QTimeZone(b"Asia/Bangkok")
@@ -116,7 +124,7 @@ class PlansPage(QWidget):
         self.tabs = QTabWidget()
         self.tabs.addTab(self._plans_tab(), "Plans")
         self.tabs.addTab(self._replay_tab(), "Replay")
-        self.tabs.addTab(self._backtest_tab(), "5m Backtest")
+        self.tabs.addTab(self._backtest_tab(), "Backtest")
         self.run_dialog = QDialog(self)
         self.run_dialog.setWindowTitle("Run plans on IQ Option Practice")
         self.run_dialog.resize(1150, 680)
@@ -384,9 +392,27 @@ class PlansPage(QWidget):
         self.backtest_sizing = QComboBox()
         self.backtest_sizing.addItem("Fixed stake", False)
         self.backtest_sizing.addItem("Martingale · recover losses + $1", True)
-        form.addRow("Position sizing", self.backtest_sizing)
+        self.backtest_sizing.addItem("1m Watch · 5 pairs · Martingale", "watch")
+        form.addRow("Plan", self.backtest_sizing)
         self.backtest_bankroll = _money(float(STARTING_FUNDS), 1, 1_000_000)
         form.addRow("Starting bankroll", self.backtest_bankroll)
+        self.backtest_payout = _money(float(PAYOUT), 1, 100)
+        self.backtest_payout.setSuffix("%")
+        form.addRow("Assumed payout", self.backtest_payout)
+        self.backtest_min_win = _money(55, 0, 100)
+        self.backtest_min_win.setSuffix("%")
+        form.addRow("Minimum estimated win chance", self.backtest_min_win)
+        self.backtest_max_recovery = _integer(3, -1, 100)
+        self.backtest_max_recovery.setSpecialValueText("Unlimited")
+        form.addRow("Recovery steps after base stake", self.backtest_max_recovery)
+        self.backtest_hours = QComboBox()
+        self.backtest_hours.addItem("2 hours · 09:30–11:30 ET", 2)
+        self.backtest_hours.addItem("3 hours · 09:30–12:30 ET", 3)
+        form.addRow("US Open window", self.backtest_hours)
+        self.backtest_every_bar = QCheckBox("Include every ready minute and news windows")
+        form.addRow("Every candle", self.backtest_every_bar)
+        self.backtest_capital_note = label("", "muted", wrap=True)
+        form.addRow("Capital per recovery sequence", self.backtest_capital_note)
         today = datetime.now(NEW_YORK).date()
         self.backtest_from = QDateEdit(QDate(today.year, 1, 1))
         self.backtest_to = QDateEdit(QDate(today.year, today.month, today.day))
@@ -400,13 +426,14 @@ class PlansPage(QWidget):
         self.backtest_input = QWidget()
         self.backtest_input.setLayout(form)
         content.addWidget(self.backtest_input)
-        content.addWidget(
-            label(
-                "Bollinger Bands + RSI · US Open 09:30–11:30 ET · 5-minute bars and simulated 5-minute expiry · 85% assumed payout",
-                "muted",
-                wrap=True,
-            )
-        )
+        self.backtest_plan_note = label("", "muted", wrap=True)
+        content.addWidget(self.backtest_plan_note)
+        self.backtest_sizing.currentIndexChanged.connect(self._backtest_mode_changed)
+        self.backtest_every_bar.toggled.connect(self._backtest_mode_changed)
+        self.backtest_hours.currentIndexChanged.connect(self._backtest_mode_changed)
+        self.backtest_max_recovery.valueChanged.connect(self._backtest_mode_changed)
+        self.backtest_payout.valueChanged.connect(self._backtest_mode_changed)
+        self._backtest_mode_changed()
         buttons = QHBoxLayout()
         self.backtest_pick = button("Open recordings…")
         self.backtest_pick.clicked.connect(self._pick_backtest_recordings)
@@ -440,6 +467,28 @@ class PlansPage(QWidget):
         layout.addWidget(panel, 1)
         return page
 
+    def _backtest_mode_changed(self) -> None:
+        watch = self.backtest_sizing.currentData() == "watch"
+        every_bar = watch and self.backtest_every_bar.isChecked()
+        self.backtest_every_bar.setEnabled(watch)
+        self.backtest_min_win.setEnabled(watch and not every_bar)
+        self.backtest_max_recovery.setEnabled(watch)
+        steps = self.backtest_max_recovery.value()
+        payout = _decimal(self.backtest_payout)
+        capital = ""
+        if watch and steps >= 0:
+            lost, stake = capital_after_losses(steps, payout)
+            capital = f"{steps} losses cost ${lost:,.2f} · with the next stake ${lost + stake:,.2f}"
+        self.backtest_capital_note.setText(capital)
+        default = ", ".join(WATCH_SYMBOLS if watch else DEFAULT_SYMBOLS)
+        if self.backtest_symbols.text() in (", ".join(DEFAULT_SYMBOLS), ", ".join(WATCH_SYMBOLS)):
+            self.backtest_symbols.setText(default)
+        mode = "1m bars and expiry · rank five pairs each minute" if watch else "5m bars and expiry"
+        end_hour = 9 + self.backtest_hours.currentData()
+        self.backtest_plan_note.setText(
+            f"Bollinger Bands + RSI · US Open 09:30–{end_hour}:30 ET · {mode} · {payout:g}% assumed payout"
+        )
+
     def _set_backtest_recordings(self, paths: tuple[Path, ...]) -> None:
         self.backtest_recordings = paths
         self.backtest_source.setText(
@@ -460,13 +509,25 @@ class PlansPage(QWidget):
             for symbol in self.backtest_symbols.text().split(",")
             if symbol.strip()
         )
+        mode = self.backtest_sizing.currentData()
+        watch = mode == "watch"
+        every_bar = watch and self.backtest_every_bar.isChecked()
+        recovery_steps = self.backtest_max_recovery.value()
         try:
             request = BacktestRequest(
                 self.backtest_from.date().toPython(),
                 self.backtest_to.date().toPython(),
                 symbols,
-                martingale=bool(self.backtest_sizing.currentData()),
+                payout=_decimal(self.backtest_payout),
+                martingale=bool(mode),
                 starting_funds=_decimal(self.backtest_bankroll),
+                watch=watch,
+                minimum_win_percent=_decimal(self.backtest_min_win)
+                if watch and not every_bar
+                else Decimal(0),
+                max_recovery_steps=recovery_steps if watch and recovery_steps >= 0 else None,
+                session_hours=self.backtest_hours.currentData(),
+                every_bar=every_bar,
             )
         except ValueError as error:
             self.message.setText(str(error))
@@ -477,14 +538,19 @@ class PlansPage(QWidget):
         if self.running:
             self._pause_playback()
             self.backtest_progress.setValue(0)
-            self.message.setText("Loading 5-minute candles and running the US Open backtest…")
+            self.message.setText(
+                f"Loading {request.frame // 60}-minute candles and running the US Open backtest…"
+            )
             self._controls()
 
     def _export_backtest(self) -> None:
         if self.backtest_report is None:
             return
         filename, _ = QFileDialog.getSaveFileName(
-            self, "Export backtest report", "us-open-5m.md", "Markdown (*.md)"
+            self,
+            "Export backtest report",
+            f"us-open-{self.backtest_report.request.frame // 60}m.md",
+            "Markdown (*.md)",
         )
         if filename:
             try:
