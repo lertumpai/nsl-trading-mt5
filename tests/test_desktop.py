@@ -6,6 +6,7 @@ import unittest
 from dataclasses import replace
 from decimal import Decimal
 from pathlib import Path
+from tempfile import TemporaryDirectory
 from types import SimpleNamespace
 from unittest.mock import patch
 
@@ -15,7 +16,7 @@ try:
     from PySide6.QtCore import QObject, QTimer, Signal
     from PySide6.QtWidgets import QApplication, QLineEdit, QMessageBox
 
-    from nsl_iqoption.desktop import TradingWindow
+    from nsl_iqoption.desktop import DASHBOARD_PAGE, TradingWindow
     from nsl_iqoption.gui_widgets import ReviewDialog
     from nsl_iqoption.gui_worker import BrokerWorker
 
@@ -25,27 +26,34 @@ except ModuleNotFoundError:
 
 from support import FIXTURE
 
+from nsl_iqoption.credentials import CredentialStoreError, SavedLogin
 from nsl_iqoption.errors import BrokerError
 from nsl_iqoption.gui_state import DesktopSnapshot
+from nsl_iqoption.market_data import PriceStatus, RecordedCandleSource
 from nsl_iqoption.models import (
+    AuthChallenge,
     Balance,
     Candle,
     CandleSeries,
+    CandleUpdate,
     Order,
     OrderState,
     Product,
     Session,
     SessionState,
+    SymbolCatalog,
 )
-from nsl_iqoption.protocol import parse_symbols
+from nsl_iqoption.protocol import expiration_for, parse_symbols
 
 if QT_AVAILABLE:
 
     class FakeWorker(QObject):
+        can_remember_login = False
         ready = Signal()
         snapshot = Signal(object)
         completed = Signal(str, object, object)
         chart_updated = Signal(str, int, object, object)
+        watchlist_updated = Signal(str, object)
         finished = Signal()
 
         def __init__(self):
@@ -396,7 +404,8 @@ class WorkerTests(unittest.TestCase):
             self.clients.append(client)
             return client
 
-        self.worker = BrokerWorker(Path("unused-test-path"), client_factory=factory)
+        directory = self.enterContext(TemporaryDirectory())
+        self.worker = BrokerWorker(Path(directory) / "orders.sqlite3", client_factory=factory)
         self.ready = False
         self.results = []
         self.worker.ready.connect(self.mark_ready)
@@ -463,3 +472,335 @@ class WorkerTests(unittest.TestCase):
         self.worker.wait(3000)
         self.assertFalse(self.worker.isRunning())
         self.assertEqual(self.clients[0].canceled_charts, [("76", 60)])
+
+
+class WatchFixtureClient(ThreadBoundClient):
+    def __init__(self):
+        super().__init__()
+        self.source = RecordedCandleSource(
+            Path(__file__).parent / "fixtures" / "watch_candles.json"
+        )
+        binary, turbo, _ = parse_symbols(FIXTURE)
+        extra = tuple(
+            replace(turbo, active_id=active_id, symbol=pair, display_name=pair, otc=False)
+            for active_id, pair in (
+                ("77", "GBPUSD"),
+                ("78", "USDJPY"),
+                ("79", "AUDUSD"),
+                ("80", "USDCAD"),
+            )
+        )
+        self.catalog = SymbolCatalog(
+            (replace(binary, payout_percent=Decimal(75)), turbo, *extra), 2_000_000_001, False
+        )
+        self.orders = []
+        self.submissions = []
+        self.price_listeners = {}
+        self.login_attempts = []
+
+    def cached_symbols(self):
+        self.check_thread()
+        return self.catalog if self.state is SessionState.CONNECTED else None
+
+    async def login(self, identifier, secret):
+        self.login_attempts.append(SavedLogin(identifier, secret))
+        if secret == "verification":
+            self.state = SessionState.CHALLENGE_REQUIRED
+            return AuthChallenge("fixture-otp", "otp", "Account verification required.")
+        await super().login(identifier, secret)
+        self.balances = [Balance("10", "practice", "USD", Decimal(100), 2)]
+        self.selected_balance_id = "10"
+        return Session(self.user_id, self.selected_balance_id, self.state)
+
+    async def list_symbols(self, *, refresh):
+        self.check_thread()
+        return self.catalog
+
+    async def get_candles(self, active_id, timeframe):
+        self.check_thread()
+        self.chart_calls.append((active_id, timeframe))
+        await asyncio.sleep(0.02)
+        return await self.source(active_id, timeframe)
+
+    async def listen_candles(self, active_id, timeframe, receive):
+        self.check_thread()
+        key = (active_id, timeframe)
+        self.price_listeners[key] = receive
+        try:
+            await asyncio.Future()
+        finally:
+            del self.price_listeners[key]
+
+    def push(self, key, *updates):
+        self.check_thread()
+        for update in updates:
+            self.price_listeners[key](update)
+
+    def list_orders(self):
+        self.check_thread()
+        return self.orders
+
+    async def prepare_order(self, order_input, *, acknowledge_unknown):
+        self.check_thread()
+        symbol = next(
+            s
+            for s in self.catalog.symbols
+            if s.active_id == order_input.symbol and s.product is order_input.product
+        )
+        now = self.transport.clock.now()
+        order = Order(
+            "fixture-order",
+            self.user_id,
+            self.selected_balance_id,
+            "practice",
+            "USD",
+            symbol.active_id,
+            symbol.symbol,
+            symbol.product,
+            order_input.direction,
+            order_input.amount,
+            order_input.duration_minutes,
+            expiration_for(symbol, order_input.duration_minutes, now),
+            now,
+        )
+        self.orders.append(order)
+        return order
+
+    async def submit_order(self, local_id, *, acknowledge_unknown):
+        self.check_thread()
+        self.submissions.append(local_id)
+        self.orders[0] = replace(self.orders[0], state=OrderState.ACCEPTED, broker_id="practice-1")
+        return self.orders[0]
+
+
+class MemoryLoginStore:
+    def __init__(self, saved=None, *, fail_save=False):
+        self.saved = saved
+        self.fail_save = fail_save
+
+    def load(self):
+        return self.saved
+
+    def save(self, login):
+        if self.fail_save:
+            raise CredentialStoreError("Could not save the login to macOS Keychain.")
+        self.saved = login
+
+    def forget(self):
+        self.saved = None
+
+
+@unittest.skipUnless(QT_AVAILABLE, "Install the gui extra to run Qt watchlist tests")
+class WatchlistDesktopTests(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls):
+        cls.app = app()
+
+    def setUp(self):
+        directory = self.enterContext(TemporaryDirectory())
+        self.database = Path(directory) / "orders.sqlite3"
+        self.clients = []
+        self.addCleanup(self.close_window)
+        self.open_window()
+
+    def open_window(self, *, credential_store=None, sign_in=True):
+        def factory():
+            client = WatchFixtureClient()
+            self.clients.append(client)
+            return client
+
+        self.worker = BrokerWorker(
+            self.database, client_factory=factory, credential_store=credential_store
+        )
+        self.window = TradingWindow(self.worker)
+        self.window.show()
+        self.worker.start()
+        self.wait_for(lambda: self.window._ready and not self.window._busy)
+        if sign_in:
+            self.sign_in()
+
+    def sign_in(self, *, remember=False):
+        self.window.identifier.setText("fixture@example.invalid")
+        self.window.password.setText("fixture")
+        self.window.remember_login.setChecked(remember)
+        self.window.login_button.click()
+        self.wait_for(lambda: self.window.market_table.rowCount() == 6 and not self.window._busy)
+
+    def close_window(self):
+        self.window.close()
+        self.assertTrue(self.worker.wait(3000))
+        self.app.processEvents()
+
+    def wait_for(self, condition):
+        deadline = time.monotonic() + 6
+        while not condition() and time.monotonic() < deadline:
+            self.app.processEvents()
+            time.sleep(0.002)
+        self.assertTrue(condition())
+
+    def add_watch(self, row, total):
+        self.window.market_table.selectRow(row)
+        self.assertTrue(self.window.watch_add_button.isEnabled())
+        self.window.watch_add_button.click()
+        self.wait_for(
+            lambda: self.window.watchlist.table.rowCount() == total and not self.window._busy
+        )
+
+    def test_watches_five_pairs_switches_chart_and_reopens_saved_rows(self):
+        for row in range(6):
+            self.add_watch(row, row + 1)
+        view = self.window.watchlist.table
+        self.window.resize(1280, 820)
+        self.window.navigation[DASHBOARD_PAGE].click()
+        self.wait_for(
+            lambda: all(
+                row.price.status is PriceStatus.READY for row in self.window.snapshot.watchlist
+            )
+        )
+        self.assertEqual(
+            {view.item(row, 0).text() for row in range(view.rowCount())},
+            {
+                "EURUSD-OTC",
+                "GBPUSD",
+                "USDJPY",
+                "AUDUSD",
+                "USDCAD",
+            },
+        )
+        self.assertEqual(view.item(0, 2).text(), view.item(1, 2).text())
+        self.assertLessEqual(
+            view.rowViewportPosition(5) + view.rowHeight(5), view.viewport().height()
+        )
+        self.assertLess(
+            self.window.chart.geometry().bottom(), self.window.chart_status.geometry().top()
+        )
+        self.assertEqual((view.item(0, 5).text(), view.item(1, 5).text()), ("75%", "85%"))
+        self.assertEqual(
+            (view.item(0, 6).text(), view.item(1, 6).text()), ("15m, 30m", "1m, 2m, 5m")
+        )
+        view.selectRow(2)
+        self.window.timeframe_buttons[300].click()
+        self.wait_for(
+            lambda: (
+                self.window.chart.series is not None
+                and (self.window.chart.series.active_id, self.window.chart.series.timeframe)
+                == ("77", 300)
+            )
+        )
+        self.window.navigation[1].click()
+        self.assertEqual(self.window.heading.text(), "Orders")
+        self.window.navigation[DASHBOARD_PAGE].click()
+        self.window.timeframe_buttons[60].click()
+        for remaining in (5, 4):
+            view.selectRow(0)
+            self.window.watchlist.remove_button.click()
+            self.wait_for(
+                lambda count=remaining: view.rowCount() == count and not self.window._busy
+            )
+        calls = self.clients[-1].chart_calls
+        removed = calls.count(("76", 60))
+        still_watched = calls.count(("80", 60))
+        self.wait_for(lambda: calls.count(("80", 60)) > still_watched)
+        self.assertEqual(calls.count(("76", 60)), removed)
+        self.assertEqual(self.clients[-1].submissions, [])
+        self.close_window()
+        self.open_window()
+        self.wait_for(lambda: self.window.watchlist.table.rowCount() == 4)
+        self.assertEqual(self.window.watchlist.table.item(0, 0).text(), "GBPUSD")
+
+    def test_manual_order_still_reviews_and_submits_while_watching(self):
+        self.add_watch(0, 1)
+        self.add_watch(1, 2)
+        self.window.navigation[DASHBOARD_PAGE].click()
+        self.window.navigation[0].click()
+        self.window.market_table.selectRow(0)
+        self.window.call_button.click()
+        self.window.amount.setText("1.00")
+        self.assertTrue(self.window.review_button.isEnabled())
+        timer = QTimer(self.window)
+
+        def confirm_review():
+            if self.window._review is not None:
+                timer.stop()
+                if self.window._review.submit_button.isEnabled():
+                    self.window._review.submit_button.click()
+                else:
+                    self.window._review.reject()
+
+        timer.timeout.connect(confirm_review)
+        timer.start(10)
+        self.window.review_button.click()
+        self.wait_for(lambda: self.window.heading.text() == "Orders" and not self.window._busy)
+        self.assertEqual(self.clients[-1].submissions, ["fixture-order"])
+        self.assertEqual(self.window.snapshot.orders[0].product, Product.TURBO)
+        self.assertIs(self.window.snapshot.orders[0].state, OrderState.ACCEPTED)
+        self.assertEqual(self.window.watchlist.table.rowCount(), 2)
+
+    def test_chart_and_watchlist_receive_the_same_push_burst(self):
+        self.add_watch(0, 1)
+        self.add_watch(1, 2)
+        self.window.navigation[DASHBOARD_PAGE].click()
+        client = self.clients[-1]
+        key = ("76", 60)
+        self.wait_for(
+            lambda: self.window.chart.series is not None and key in client.price_listeners
+        )
+        price = self.window.chart.series.candles[-1]
+        updates = []
+        self.worker.watchlist_updated.connect(lambda _, rows: updates.append(rows))
+        first = CandleUpdate(replace(price, close=Decimal("1.1026")), 2_000_000_002_000_000_000)
+        latest = replace(
+            first, candle=replace(price, close=Decimal("1.1027")), at_ns=first.at_ns + 1
+        )
+        self.worker._loop.call_soon_threadsafe(client.push, key, first, latest, first)
+        view = self.window.watchlist.table
+        self.wait_for(lambda: view.item(0, 2).text() == "1.1027" and bool(updates))
+        self.assertEqual(view.item(1, 2).text(), "1.1027")
+        self.assertEqual(view.item(0, 7).text(), "Streaming")
+        self.assertEqual(self.window.chart.series.candles[-1].close, Decimal("1.1027"))
+        streamed = [rows for rows in updates if any(row.price.streaming for row in rows)]
+        self.assertEqual(len(streamed), 1)
+        self.assertEqual(client.chart_calls.count(key), 1)
+
+    def test_remembered_login_connects_on_reopen_and_forget_stops_it(self):
+        self.close_window()
+        store = MemoryLoginStore()
+        self.open_window(credential_store=store, sign_in=False)
+        self.assertEqual(self.clients[-1].login_attempts, [])
+        self.assertFalse(self.window.remember_login.isChecked())
+        self.sign_in(remember=True)
+        saved = SavedLogin("fixture@example.invalid", "fixture")
+        self.assertEqual(store.saved, saved)
+        self.close_window()
+        self.open_window(credential_store=store, sign_in=False)
+        self.assertEqual(self.clients[-1].login_attempts, [saved])
+        self.assertEqual(self.window.identifier.text(), saved.identifier)
+        self.assertEqual(self.window.password.text(), "")
+        self.assertIs(self.window.snapshot.state, SessionState.CONNECTED)
+        self.window.forget_login.click()
+        self.wait_for(lambda: store.saved is None and not self.window._busy)
+        self.assertFalse(self.window.remember_login.isChecked())
+        self.assertIs(self.window.snapshot.state, SessionState.CONNECTED)
+        self.close_window()
+        self.open_window(credential_store=store, sign_in=False)
+        self.assertEqual(self.clients[-1].login_attempts, [])
+
+    def test_saved_login_verification_opens_account_without_retrying(self):
+        self.close_window()
+        saved = SavedLogin("fixture@example.invalid", "verification")
+        store = MemoryLoginStore(saved)
+        self.open_window(credential_store=store, sign_in=False)
+        self.assertEqual(self.window.heading.text(), "Account")
+        self.assertIn("verification", self.window.notice.text())
+        self.assertEqual(self.window.password.text(), "")
+        self.assertEqual(self.clients[-1].login_attempts, [saved])
+        self.assertEqual(store.saved, saved)
+
+    def test_keychain_write_failure_keeps_the_successful_session(self):
+        self.close_window()
+        store = MemoryLoginStore(fail_save=True)
+        self.open_window(credential_store=store, sign_in=False)
+        self.sign_in(remember=True)
+        self.assertIs(self.window.snapshot.state, SessionState.CONNECTED)
+        self.assertIsNone(store.saved)
+        self.assertIn("Could not save", self.window.keychain_status.text())

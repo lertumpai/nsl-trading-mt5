@@ -176,6 +176,27 @@ class WebSocketTransport:
             envelope_name="subscribeMessage",
         )
 
+    async def candle_subscription(self, active_id: str, timeframe: int, *, enabled: bool) -> None:
+        """Send a price subscription. Candle events also work without a result ACK."""
+        if not self.connected:
+            raise BrokerError("NETWORK_TIMEOUT", "WebSocket is disconnected.")
+        envelope = {
+            "name": "subscribeMessage" if enabled else "unsubscribeMessage",
+            "request_id": str(uuid.uuid4()),
+            "local_time": int(time.monotonic() - self._started_at),
+            "msg": {
+                "name": "candle-generated",
+                "params": {"routingFilters": {"active_id": int(active_id), "size": timeframe}},
+            },
+        }
+        try:
+            async with asyncio.timeout(min(2, self.request_timeout)):
+                await self.ws.send_str(dumps(envelope))
+        except (TimeoutError, aiohttp.ClientError, OSError, RuntimeError):
+            raise BrokerError(
+                "NETWORK_TIMEOUT", "Could not change the price subscription."
+            ) from None
+
     def dispatch(self, envelope: dict) -> None:
         name = envelope.get("name")
         payload = envelope.get("msg")

@@ -35,6 +35,10 @@ def broker_failure(payload: object) -> BrokerError | None:
     if not failed:
         return None
     text = str(payload.get("message", payload.get("error", ""))).lower()
+    if str(payload.get("code")) == "429" or any(
+        phrase in text for phrase in ("rate limit", "too many requests")
+    ):
+        return BrokerRejection("RATE_LIMITED", "Broker rate limited the request.")
     if any(s in text for s in ("version", "unknown method", "unknown message", "not supported")):
         return BrokerRejection(
             "PROTOCOL_UNSUPPORTED", "Broker does not support this protocol request."

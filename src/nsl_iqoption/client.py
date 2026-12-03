@@ -5,6 +5,7 @@ import logging
 import random
 import time
 import uuid
+from collections.abc import Callable
 from dataclasses import replace
 from decimal import Decimal, InvalidOperation
 from pathlib import Path
@@ -17,6 +18,7 @@ from .models import (
     AuthChallenge,
     Balance,
     CandleSeries,
+    CandleUpdate,
     Order,
     OrderInput,
     OrderState,
@@ -71,6 +73,9 @@ class IQOptionClient:
         self._payout_task: asyncio.Task | None = None
         self._catalog_generation = 0
         self._balance_dirty = False
+        self._candle_listeners: dict[
+            tuple[str, int], tuple[Callable[[CandleUpdate], None], asyncio.Event]
+        ] = {}
         self.protocol_versions: dict[str, str] = {}
         self.transport.on_event = self._on_event
         self.transport.on_disconnect = self._on_disconnect
@@ -213,6 +218,64 @@ class IQOptionClient:
         if any(c.start > now or c.end > now + timeframe for c in candles):
             raise BrokerError("PROTOCOL_UNSUPPORTED", "Broker returned future candle times.")
         return CandleSeries(active_id, timeframe, candles[-count:], now)
+
+    async def listen_candles(
+        self, active_id: str, timeframe: int, receive: Callable[[CandleUpdate], None]
+    ) -> None:
+        """Route candle updates until the caller cancels or the socket disconnects."""
+        self._require_connection()
+        key = (identifier(active_id), timeframe)
+        if (
+            type(timeframe) is not int
+            or timeframe not in dict(CHART_TIMEFRAMES).values()
+            or key in self._candle_listeners
+        ):
+            raise BrokerError("INVALID_INPUT", "Invalid or duplicate price subscription.")
+        if not any(symbol.active_id == key[0] for symbol in self._symbols or ()):
+            raise BrokerError("SYMBOL_UNAVAILABLE", "Select a symbol from the broker catalog.")
+        stopped = asyncio.Event()
+        socket = self.transport.ws
+        self._candle_listeners[key] = (receive, stopped)
+        try:
+            await self.transport.candle_subscription(*key, enabled=True)
+            await stopped.wait()
+        finally:
+            stopped.set()
+            try:
+                if not self._closing and self.transport.ws is socket and self.transport.connected:
+                    await self.transport.candle_subscription(*key, enabled=False)
+            except BrokerError:
+                pass
+            finally:
+                del self._candle_listeners[key]
+
+    def _candle_event(self, payload: object) -> None:
+        if (
+            self._closing
+            or self.state is not SessionState.CONNECTED
+            or not isinstance(payload, dict)
+        ):
+            return
+        try:
+            active_id = identifier(payload["active_id"])
+            timeframe = int(identifier(payload["size"]))
+            listener = self._candle_listeners.get((active_id, timeframe))
+            if listener is None or listener[1].is_set():
+                return
+            at_ns = int(identifier(payload["at"]))
+            candle = parse_candles({"candles": [payload]}, timeframe)[0]
+            update = CandleUpdate(candle, at_ns)
+            if not candle.start <= update.observed_at <= candle.end:
+                return
+            if abs(update.observed_at - self.transport.clock.now()) > 5:
+                return
+        except (BrokerError, KeyError, ValueError, OverflowError):
+            return
+        listener[0](update)
+
+    def _stop_candle_listeners(self) -> None:
+        for _, stopped in self._candle_listeners.values():
+            stopped.set()
 
     def select_balance(self, balance_id: str, *, enable_real: bool = False) -> Balance:
         self._require_connection()
@@ -632,6 +695,9 @@ class IQOptionClient:
     def _on_event(self, envelope: dict) -> None:
         name = envelope.get("name")
         payload = envelope.get("msg")
+        if name == "candle-generated":
+            self._candle_event(payload)
+            return
         if name in ("balance-changed", "order-changed", "position-changed", "option-closed"):
             self._balance_dirty = True
         if name == "commission-changed":
@@ -685,6 +751,7 @@ class IQOptionClient:
                         log.warning("Unrecognized position event local_id=%s", order.local_id)
 
     def _on_disconnect(self) -> None:
+        self._stop_candle_listeners()
         if self._closing or self.state in (
             SessionState.AUTHENTICATING,
             SessionState.SESSION_EXPIRED,
@@ -744,6 +811,7 @@ class IQOptionClient:
 
     async def logout(self) -> bool:
         self._closing = True
+        self._stop_candle_listeners()
         for task in (self._refresh_task, self._reconnect_task, self._payout_task):
             if task is not None and task is not asyncio.current_task():
                 task.cancel()

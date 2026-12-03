@@ -5,6 +5,8 @@ import logging
 import sys
 from pathlib import Path
 
+log = logging.getLogger(__name__)
+
 
 def main() -> None:
     parser = argparse.ArgumentParser(description="NSL IQ Option desktop trading workspace")
@@ -18,6 +20,7 @@ def main() -> None:
     try:
         from PySide6.QtWidgets import QApplication
 
+        from .credentials import MacKeychain
         from .desktop import TradingWindow
         from .gui_worker import BrokerWorker
     except ImportError:
@@ -33,7 +36,18 @@ def main() -> None:
     app.setApplicationName("NSL IQ Option")
     app.setOrganizationName("NSL")
     app.setStyle("Fusion")
-    worker = BrokerWorker(args.journal, auth_style=args.auth_style, timeout=args.timeout)
+    credential_store = None
+    if sys.platform == "darwin":
+        try:
+            credential_store = MacKeychain()
+        except ImportError:
+            log.warning("macOS Keychain support requires reinstalling the gui extra.")
+    worker = BrokerWorker(
+        args.journal,
+        auth_style=args.auth_style,
+        timeout=args.timeout,
+        credential_store=credential_store,
+    )
     window = TradingWindow(worker)
     window.show()
     worker.start()

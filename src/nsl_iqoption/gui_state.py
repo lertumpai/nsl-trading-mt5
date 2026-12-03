@@ -5,7 +5,15 @@ from dataclasses import dataclass
 from decimal import Decimal, InvalidOperation
 
 from .errors import BrokerError
+from .market_data import MarketSnapshot
 from .models import Balance, Order, OrderInput, OrderState, Product, SessionState, Symbol
+from .watchlist import WatchItem
+
+
+@dataclass(frozen=True)
+class WatchRow:
+    item: WatchItem
+    price: MarketSnapshot
 
 
 @dataclass(frozen=True)
@@ -20,6 +28,9 @@ class DesktopSnapshot:
     catalog_stale: bool = True
     server_time: float | None = None
     sampled_at: float = 0.0
+    watchlist: tuple[WatchRow, ...] = ()
+    saved_identifier: str | None = None
+    keychain_warning: str | None = None
 
     def now(self) -> float | None:
         age = time.monotonic() - self.sampled_at

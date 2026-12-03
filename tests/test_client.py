@@ -234,6 +234,51 @@ class ClientTests(unittest.IsolatedAsyncioTestCase):
             await self.client.get_candles("76", 60)
         self.assertEqual(self.broker.orders, [])
 
+    async def test_candle_subscription_routes_valid_updates_and_unsubscribes(self):
+        await self.login()
+        await self.client.list_symbols()
+        updates = asyncio.Queue()
+        listen = asyncio.create_task(self.client.listen_candles("76", 60, updates.put_nowait))
+        try:
+            await asyncio.sleep(0)
+            await self.client.get_candles("76", 60)
+            subscriptions = [
+                envelope
+                for envelope in self.broker.requests
+                if isinstance(envelope.get("msg"), dict)
+                and envelope["msg"].get("name") == "candle-generated"
+            ]
+            self.assertEqual(len(subscriptions), 1)
+            self.assertEqual(subscriptions[0]["name"], "subscribeMessage")
+            self.assertEqual(
+                subscriptions[0]["msg"]["params"]["routingFilters"], {"active_id": 76, "size": 60}
+            )
+            candle = {
+                "active_id": 76,
+                "size": 60,
+                "at": 2_000_000_000_000_000_001,
+                "from": 1_999_999_980,
+                "to": 2_000_000_040,
+                "open": "1.11",
+                "close": "1.12",
+                "min": "1.10",
+                "max": "1.15",
+            }
+            socket = next(iter(self.broker.sockets))
+            for invalid in (dict(candle, active_id=1), dict(candle, close="2.00")):
+                await self.broker.reply(socket, "candle-generated", invalid)
+            await self.broker.reply(socket, "candle-generated", candle)
+            update = await asyncio.wait_for(updates.get(), timeout=1)
+            self.assertEqual(update.at_ns, candle["at"])
+            self.assertEqual(update.candle.close, Decimal("1.12"))
+            self.assertTrue(updates.empty())
+        finally:
+            listen.cancel()
+            await asyncio.gather(listen, return_exceptions=True)
+        await self.client.get_candles("76", 60)
+        self.assertTrue(any(r["name"] == "unsubscribeMessage" for r in self.broker.requests))
+        self.assertEqual(self.broker.orders, [])
+
     async def test_initialization_read_only_version_fallback(self):
         self.broker.reject_v4 = True
         await self.login()

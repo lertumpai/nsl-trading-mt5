@@ -1,10 +1,12 @@
 """Native desktop workspace; GUI callbacks never access the broker client."""
 
+from dataclasses import replace
 from decimal import ROUND_CEILING, ROUND_FLOOR, Decimal, InvalidOperation
 
 from PySide6.QtCore import QSignalBlocker, Qt, Slot
 from PySide6.QtGui import QAction, QCloseEvent, QColor, QFont, QKeySequence
 from PySide6.QtWidgets import (
+    QBoxLayout,
     QButtonGroup,
     QCheckBox,
     QComboBox,
@@ -27,6 +29,7 @@ from PySide6.QtWidgets import (
 from .errors import BrokerError
 from .gui_chart import PriceChart
 from .gui_state import DesktopSnapshot, expiration_choices, ticket_input
+from .gui_watchlist import WatchlistPanel
 from .gui_widgets import (
     STYLE,
     ReviewDialog,
@@ -42,6 +45,8 @@ from .gui_worker import BrokerWorker
 from .models import CHART_TIMEFRAMES, AuthChallenge, Order, OrderState, SessionState, Symbol
 from .protocol import expiration_for
 
+DASHBOARD_PAGE = 3
+
 
 class TradingWindow(QMainWindow):
     def __init__(self, worker: BrokerWorker):
@@ -49,6 +54,7 @@ class TradingWindow(QMainWindow):
         self.worker = worker
         self.snapshot = DesktopSnapshot()
         self._ready = False
+        self._checked_saved_login = False
         self._busy = False
         self._closing = False
         self._closed = False
@@ -75,6 +81,7 @@ class TradingWindow(QMainWindow):
         self.worker.snapshot.connect(self._on_snapshot)
         self.worker.completed.connect(self._completed)
         self.worker.chart_updated.connect(self._chart_updated)
+        self.worker.watchlist_updated.connect(self._watchlist_updated)
         self.worker.finished.connect(self._worker_finished)
         self._controls()
         quit_action = QAction("Quit", self)
@@ -98,16 +105,18 @@ class TradingWindow(QMainWindow):
         side.addWidget(label("NSL", "brand"))
         side.addWidget(label("IQ OPTION", "brandCaption"))
         side.addSpacing(35)
-        self.navigation = []
+        self.navigation = {}
         nav_group = QButtonGroup(self)
-        for index, title in enumerate(("Workspace", "Orders", "Account")):
+        for index, title in (
+            (DASHBOARD_PAGE, "Dashboard"), (0, "Markets"), (1, "Orders"), (2, "Account")
+        ):
             nav = button(title)
             nav.setObjectName("nav")
             nav.setCheckable(True)
             nav.clicked.connect(lambda checked=False, page=index: self._navigate(page))
             nav_group.addButton(nav, index)
             side.addWidget(nav)
-            self.navigation.append(nav)
+            self.navigation[index] = nav
         self.navigation[0].setChecked(True)
         side.addStretch()
         side.addWidget(label("Manual trading", "sideNote"))
@@ -120,7 +129,7 @@ class TradingWindow(QMainWindow):
         header = QHBoxLayout()
         titles = QVBoxLayout()
         titles.setSpacing(5)
-        self.heading = label("Trading workspace", "heading")
+        self.heading = label("Markets", "heading")
         self.subtitle = label("Select a market. Review every order.", "muted")
         titles.addWidget(self.heading)
         titles.addWidget(self.subtitle)
@@ -139,9 +148,10 @@ class TradingWindow(QMainWindow):
         self.notice.setMinimumHeight(28)
         body.addWidget(self.notice)
         self.pages = QStackedWidget()
-        self.pages.addWidget(self._workspace())
+        self.pages.addWidget(self._markets_page())
         self.pages.addWidget(self._orders_page())
         self.pages.addWidget(self._account_page())
+        self.pages.addWidget(self._dashboard_page())
         body.addWidget(self.pages, 1)
         footer = QHBoxLayout()
         self.activity = label("Ready when you are.", "small")
@@ -151,7 +161,7 @@ class TradingWindow(QMainWindow):
         body.addLayout(footer)
         outer.addWidget(content, 1)
 
-    def _workspace(self) -> QWidget:
+    def _markets_page(self) -> QWidget:
         page = QWidget()
         layout = QVBoxLayout(page)
         layout.setContentsMargins(0, 0, 0, 0)
@@ -167,6 +177,7 @@ class TradingWindow(QMainWindow):
         layout.addLayout(stats)
         panels = QHBoxLayout()
         panels.setSpacing(12)
+        self._market_panels = panels
         market_card, market = card()
         market_card.setFixedWidth(286)
         market.setContentsMargins(12, 16, 12, 16)
@@ -230,8 +241,12 @@ class TradingWindow(QMainWindow):
         market.addWidget(self.market_stack, 1)
         self.catalog_note = label("No catalog loaded", "small")
         market.addWidget(self.catalog_note)
+        self.watch_add_button = button("Add to Watch")
+        self.watch_add_button.clicked.connect(lambda: self._change_watch(add=True))
+        market.addWidget(self.watch_add_button)
         panels.addWidget(market_card)
-        panels.addWidget(self._chart_panel(), 1)
+        self._chart_frame = self._chart_panel()
+        panels.addWidget(self._chart_frame, 1)
         ticket_card, ticket = card()
         ticket_card.setMinimumWidth(244)
         ticket.setContentsMargins(16, 16, 16, 16)
@@ -320,12 +335,45 @@ class TradingWindow(QMainWindow):
         layout.addLayout(panels, 1)
         return page
 
+    def _dashboard_page(self) -> QWidget:
+        scroll = QScrollArea()
+        scroll.setFrameShape(QFrame.Shape.NoFrame)
+        scroll.setWidgetResizable(True)
+        scroll.setHorizontalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
+        page = QWidget()
+        scroll.setWidget(page)
+        self._dashboard_layout = QVBoxLayout(page)
+        self._dashboard_layout.setContentsMargins(0, 0, 0, 0)
+        self._dashboard_layout.setSpacing(12)
+        self.watchlist = WatchlistPanel()
+        self.watchlist.browse_button.clicked.connect(lambda: self._navigate(0))
+        self.watchlist.remove_button.clicked.connect(lambda: self._change_watch(add=False))
+        self.watchlist.selection_changed.connect(self._select_watch)
+        self._dashboard_layout.addWidget(self.watchlist)
+        return scroll
+
+    def _change_watch(self, *, add: bool) -> None:
+        item = self._selected_symbol() if add else self.watchlist.selected()
+        if item is not None:
+            self._request(
+                "watch_add" if add else "watch_remove",
+                user_id=self.snapshot.user_id,
+                active_id=item.active_id,
+                product=item.product.value,
+            )
+
+    def _select_watch(self) -> None:
+        self._controls()
+        self._sync_chart()
+
     def _chart_panel(self) -> QWidget:
         frame, layout = card()
         layout.setContentsMargins(14, 16, 14, 14)
         layout.setSpacing(10)
         self.chart_title = label("Price chart", "cardTitle")
         layout.addWidget(self.chart_title)
+        self._chart_toolbar = QVBoxLayout()
+        self._chart_toolbar.setSpacing(10)
         timeframes = QHBoxLayout()
         timeframes.setSpacing(4)
         self.timeframe_buttons = {}
@@ -341,7 +389,7 @@ class TradingWindow(QMainWindow):
             timeframes.addWidget(control)
         self.timeframe_buttons[60].setChecked(True)
         timeframes.addStretch()
-        layout.addLayout(timeframes)
+        self._chart_toolbar.addLayout(timeframes)
         tools = QHBoxLayout()
         tools.setSpacing(6)
         self.chart_style = QComboBox()
@@ -355,7 +403,8 @@ class TradingWindow(QMainWindow):
             setattr(self, f"{attribute}_toggle", control)
             tools.addWidget(control)
         tools.addStretch()
-        layout.addLayout(tools)
+        self._chart_toolbar.addLayout(tools)
+        layout.addLayout(self._chart_toolbar)
         self.chart = PriceChart()
         layout.addWidget(self.chart, 1)
         view = QHBoxLayout()
@@ -394,12 +443,17 @@ class TradingWindow(QMainWindow):
         self.chart.update()
 
     def _sync_chart(self) -> None:
-        symbol = self._selected_symbol()
+        page = self.pages.currentIndex()
+        selection = None
+        if page == 0:
+            selection = self._selected_symbol()
+        elif page == DASHBOARD_PAGE:
+            selection = self.watchlist.selected()
         title = next(title for title, value in CHART_TIMEFRAMES if value == self._timeframe)
-        self.chart_title.setText(f"{symbol.symbol} · {title}" if symbol else "Price chart")
+        self.chart_title.setText(f"{selection.symbol} · {title}" if selection else "Price chart")
         key = (
-            (self.snapshot.user_id, symbol.active_id, self._timeframe)
-            if self._ready and symbol and self.snapshot.state is SessionState.CONNECTED
+            (self.snapshot.user_id, selection.active_id, self._timeframe)
+            if self._ready and selection and self.snapshot.state is SessionState.CONNECTED
             else None
         )
         if key == self._chart_key:
@@ -411,22 +465,24 @@ class TradingWindow(QMainWindow):
             if self._ready:
                 self.worker.request("chart", active_id=None)
         else:
-            self.chart.clear(f"Loading {symbol.symbol} · {title} candles…")
+            self.chart.clear(f"Loading {selection.symbol} · {title} candles…")
             self.chart_status.setText("Loading broker price history…")
-            self.worker.request("chart", active_id=symbol.active_id, timeframe=self._timeframe)
+            self.worker.request("chart", active_id=selection.active_id, timeframe=self._timeframe)
 
     @Slot(str, int, object, object)
     def _chart_updated(self, active_id: str, timeframe: int, series: object, error: object) -> None:
         if self._closing or self._chart_key != (self.snapshot.user_id, active_id, timeframe):
             return
         if error:
+            if series is not None:
+                self.chart.set_series(series)
             self.chart_status.setText(f"Chart unavailable · {error[1]} · retrying")
             if self.chart.series is None:
                 self.chart.clear("Broker price history is unavailable. Retrying…")
         else:
             self.chart.set_series(series)
             self.chart_status.setText(
-                f"{len(series.candles)} broker candles · sampled {local_time(series.server_time)} · refresh every 3s"
+                f"{len(series.candles)} broker candles · sampled {local_time(series.server_time)}"
             )
 
     def _adjust_amount(self, action: str) -> None:
@@ -545,20 +601,23 @@ class TradingWindow(QMainWindow):
             )
         )
         form.addWidget(self.show_password)
+        self.remember_login = QCheckBox("Remember account and sign in at startup")
+        self.remember_login.setVisible(self.worker.can_remember_login)
+        form.addWidget(self.remember_login)
         self.login_button = button("Connect account", primary=True)
         self.login_button.clicked.connect(self._login)
         self.logout_button = button("Disconnect")
         self.logout_button.clicked.connect(lambda: self._request("logout"))
         form.addWidget(self.login_button)
         form.addWidget(self.logout_button)
+        self.forget_login = button("Forget saved account")
+        self.forget_login.clicked.connect(lambda: self._request("forget_login"))
+        self.forget_login.setVisible(self.worker.can_remember_login)
+        form.addWidget(self.forget_login)
         form.addWidget(divider())
-        form.addWidget(
-            label(
-                "Your password is kept in memory for sign-in and isn’t saved to disk.",
-                "small",
-                wrap=True,
-            )
-        )
+        self.keychain_status = label("", "small", wrap=True)
+        self.keychain_status.setVisible(self.worker.can_remember_login)
+        form.addWidget(self.keychain_status)
         form.addWidget(
             label("Additional verification codes aren’t supported yet.", "small", wrap=True)
         )
@@ -568,13 +627,24 @@ class TradingWindow(QMainWindow):
     def _navigate(self, page: int) -> None:
         self.pages.setCurrentIndex(page)
         self.navigation[page].setChecked(True)
+        if page == DASHBOARD_PAGE and self._dashboard_layout.indexOf(self._chart_frame) < 0:
+            self._chart_toolbar.setDirection(QBoxLayout.Direction.LeftToRight)
+            self._dashboard_layout.addWidget(self._chart_frame, 1)
+            self._chart_frame.show()
+        elif page == 0 and self._market_panels.indexOf(self._chart_frame) < 0:
+            self._chart_toolbar.setDirection(QBoxLayout.Direction.TopToBottom)
+            self._market_panels.insertWidget(1, self._chart_frame, 1)
+            self._chart_frame.show()
         titles = (
-            ("Trading workspace", "Select a market. Review every order."),
+            ("Markets", "Browse instruments and review manual orders."),
             ("Orders", "Broker status and recorded outcomes."),
             ("Account", "Manage your IQ Option connection."),
+            ("Dashboard", "Follow watched markets and inspect their price history."),
         )
         self.heading.setText(titles[page][0])
         self.subtitle.setText(titles[page][1])
+        self._sync_chart()
+        self._controls()
 
     def _notify(self, text: str, *, error: bool = False) -> None:
         self.notice.setText(text)
@@ -587,6 +657,8 @@ class TradingWindow(QMainWindow):
         self._controls()
         messages = {
             "login": "Connecting your account…",
+            "login_saved": "Checking for a saved account in macOS Keychain…",
+            "forget_login": "Removing the saved account…",
             "symbols": "Refreshing broker markets…",
             "balance": "Selecting account…",
             "prepare": "Preparing your order…",
@@ -607,10 +679,26 @@ class TradingWindow(QMainWindow):
         self._ready = True
         self._controls()
         self._sync_chart()
+        if self.worker.can_remember_login and not self._checked_saved_login:
+            self._checked_saved_login = True
+            self._request("login_saved")
 
     @Slot(object)
     def _on_snapshot(self, snapshot: DesktopSnapshot) -> None:
+        previous_identifier = self.snapshot.saved_identifier
         self.snapshot = snapshot
+        if snapshot.saved_identifier != previous_identifier:
+            if snapshot.saved_identifier and not self.identifier.text():
+                self.identifier.setText(snapshot.saved_identifier)
+            self.remember_login.setChecked(snapshot.saved_identifier is not None)
+        self.keychain_status.setText(
+            snapshot.keychain_warning
+            or (
+                "Saved in macOS Keychain. Disconnect ends the current session."
+                if snapshot.saved_identifier
+                else "The saved account is stored in macOS Keychain."
+            )
+        )
         balance = snapshot.selected_balance()
         self.account_stat.value.setText(balance.mode.title() if balance else "—")
         self.account_stat.note.setText(
@@ -659,10 +747,20 @@ class TradingWindow(QMainWindow):
         self.ack_unknown.setVisible(bool(unknown))
         self.stake_label.setText(f"Stake · {balance.currency}" if balance else "Stake")
         self._render_markets()
+        self.watchlist.render(snapshot)
         self._render_orders()
         self._sync_ticket()
         self._controls()
         self._sync_chart()
+
+    @Slot(str, object)
+    def _watchlist_updated(self, user_id: str, rows: object) -> None:
+        if self._closing or self.snapshot.user_id != user_id:
+            return
+        if self.snapshot.state is not SessionState.CONNECTED:
+            return
+        self.snapshot = replace(self.snapshot, watchlist=rows)
+        self.watchlist.render(self.snapshot)
 
     def _filtered_symbols(self) -> list[Symbol]:
         search = self.search.text().strip().casefold()
@@ -684,6 +782,7 @@ class TradingWindow(QMainWindow):
         if signature != self._market_signature:
             self._market_signature = signature
             with QSignalBlocker(self.market_table):
+                self.market_table.clearSelection()
                 self.market_table.setRowCount(len(symbols))
                 for row, symbol in enumerate(symbols):
                     status = symbol.market_status(now)
@@ -724,6 +823,8 @@ class TradingWindow(QMainWindow):
             )
         else:
             self.catalog_note.setText("No catalog loaded")
+        if hasattr(self, "watchlist"):
+            self._watch_controls()
 
     def _selected_symbol(self) -> Symbol | None:
         return next(
@@ -807,8 +908,9 @@ class TradingWindow(QMainWindow):
                     self.purchase_hint.setText(
                         f"Purchase window: {max(0, int(expiration - symbol.purchase_cutoff - now))}s"
                     )
-                    self.chart.expiration = expiration
-                    self.chart.cutoff = expiration - symbol.purchase_cutoff
+                    if self.pages.currentIndex() == 0:
+                        self.chart.expiration = expiration
+                        self.chart.cutoff = expiration - symbol.purchase_cutoff
                 except BrokerError as error:
                     self.purchase_hint.setText(error.message)
         self.chart.update()
@@ -836,7 +938,11 @@ class TradingWindow(QMainWindow):
                         )
                 except InvalidOperation:
                     pass
-        selected = self._selected_symbol()
+        selected = (
+            self.watchlist.selected()
+            if self.pages.currentIndex() == DASHBOARD_PAGE
+            else self._selected_symbol()
+        )
         positions = [
             o
             for o in self.snapshot.orders
@@ -899,7 +1005,9 @@ class TradingWindow(QMainWindow):
             return
         self.password.clear()
         self.show_password.setChecked(False)
-        self._request("login", identifier=identifier, secret=secret)
+        self._request(
+            "login", identifier=identifier, secret=secret, remember=self.remember_login.isChecked()
+        )
 
     def _prepare(self) -> None:
         symbol = self._ticket_symbol()
@@ -1017,13 +1125,34 @@ class TradingWindow(QMainWindow):
         if order and order.state is OrderState.PREPARED:
             self._show_review(order, acknowledge_unknown=self.ack_unknown.isChecked())
 
+    def _watch_controls(self) -> None:
+        ready = self._ready and not self._busy and not self._closing
+        symbol = self._selected_symbol() if self.market_table.selectedItems() else None
+        watching = symbol is not None and any(
+            row.item.key == (symbol.active_id, symbol.product) for row in self.snapshot.watchlist
+        )
+        self.watch_add_button.setText("Watching" if watching else "Add to Watch")
+        self.watch_add_button.setEnabled(
+            ready
+            and self.snapshot.state is SessionState.CONNECTED
+            and symbol is not None
+            and not watching
+        )
+        self.watchlist.remove_button.setEnabled(
+            ready and self.snapshot.user_id is not None and self.watchlist.selected() is not None
+        )
+
     def _controls(self) -> None:
-        if not hasattr(self, "login_button"):
+        if not hasattr(self, "watchlist"):
             return
         ready = self._ready and not self._busy and not self._closing
         connected = self.snapshot.state is SessionState.CONNECTED
         for widget in (self.identifier, self.password, self.show_password, self.login_button):
             widget.setEnabled(ready and not connected)
+        self.remember_login.setEnabled(ready and not connected)
+        self.forget_login.setEnabled(
+            ready and (self.snapshot.saved_identifier is not None or self.snapshot.keychain_warning is not None)
+        )
         self.logout_button.setEnabled(ready and self.snapshot.user_id is not None)
         self.refresh_markets.setEnabled(ready and connected)
         self.balance_combo.setEnabled(ready and connected)
@@ -1063,6 +1192,7 @@ class TradingWindow(QMainWindow):
         self.review_saved_button.setEnabled(
             bool(ready and connected and order and order.state is OrderState.PREPARED)
         )
+        self._watch_controls()
         self._update_ticket_preview()
 
     @Slot(str, object, object)
@@ -1073,6 +1203,8 @@ class TradingWindow(QMainWindow):
         if self._closing:
             return
         if error:
+            if operation == "login_saved":
+                self._navigate(2)
             if operation == "balance":
                 with QSignalBlocker(self.balance_combo):
                     self.balance_combo.setCurrentIndex(
@@ -1080,13 +1212,21 @@ class TradingWindow(QMainWindow):
                     )
             self._notify(f"{error[1]} ({error[0]})", error=True)
             return
-        if operation == "login":
+        if operation in ("login", "login_saved"):
             if isinstance(value, AuthChallenge):
+                self._navigate(2)
                 self._notify(value.message, error=True)
-            else:
+            elif value is not None:
                 self._notify("Account connected. Loading your markets…")
                 self._navigate(0)
                 self._request("symbols")
+        elif operation == "forget_login":
+            self._notify(
+                "Saved account removed."
+                if value
+                else self.snapshot.keychain_warning or "Could not remove the saved account.",
+                error=not value,
+            )
         elif operation == "prepare":
             self._show_review(value, acknowledge_unknown=self._pending_ack)
         elif operation == "submit":
@@ -1133,6 +1273,10 @@ class TradingWindow(QMainWindow):
             self._notify(f"Selected {value.mode} balance {value.id} · {value.currency}.")
         elif operation == "reconcile":
             self._notify(f"Recorded status: {value.state}.")
+        elif operation == "watch_add":
+            self._notify("Added to Watchlist.")
+        elif operation == "watch_remove":
+            self._notify("Removed from Watchlist.")
 
     def closeEvent(self, event: QCloseEvent) -> None:
         if self._closed or not self.worker.isRunning():

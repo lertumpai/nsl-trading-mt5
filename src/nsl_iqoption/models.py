@@ -117,6 +117,16 @@ class CandleSeries:
 
 
 @dataclass(frozen=True)
+class CandleUpdate:
+    candle: Candle
+    at_ns: int
+
+    @property
+    def observed_at(self) -> float:
+        return self.at_ns / 1_000_000_000
+
+
+@dataclass(frozen=True)
 class OrderInput:
     symbol: str
     product: Product

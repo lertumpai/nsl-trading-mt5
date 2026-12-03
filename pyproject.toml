@@ -11,7 +11,10 @@ dependencies = ["aiohttp>=3.13,<4", "simplejson>=3.20,<4"]
 
 [project.optional-dependencies]
 dev = ["ruff>=0.14,<1"]
-gui = ["PySide6-Essentials>=6.8,<7"]
+gui = [
+    "PySide6-Essentials>=6.8,<7",
+    "pyobjc-framework-Security>=12,<13; sys_platform == 'darwin'",
+]
 
 [project.scripts]
 nsl-iqoption = "nsl_iqoption.cli:main"

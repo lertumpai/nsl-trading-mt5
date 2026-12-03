@@ -49,6 +49,10 @@ The request/response schema follows public client source, not an official suppor
 
 The ticket merges expiration choices by active ID and symbol name and maps each choice back to its original Binary or Turbo metadata. One-minute expiry retains the existing Turbo path and does not relabel or alter the underlying order body. Payout, schedule, stake limits, and cutoff are read from the routed product. The UI presents Higher/Lower, investment amount, expiry, payout/profit estimate, purchase-window countdown, and positions as described in [IQ Option's official binary options guide](https://blog.iqoption.com/en/how-to-trade-binary-options-an-a-z-guide-from-iq-option/). Digital strike selection, Blitz, early sell/refund quotes, and other product APIs remain unsupported; no unverified trading payloads were added.
 
+## Price stream
+
+For each watched or charted active ID and timeframe, the desktop subscribes to `candle-generated` over its existing WebSocket. It uses a newer update to display the current candle and coalesces pending UI refreshes for 50 ms. Confirmed closed bars still come from `get-candles`, which polls about every three seconds and provides the fallback price. After five seconds without a newer push, the Watchlist shows the latest available polled or stale price. Subscription and delivery have passed synthetic checks. Live event availability and delivery frequency remain to be verified for the target account and products. [Public subscription implementation](https://raw.githubusercontent.com/iqoptionapi/iqoptionapi/master/iqoptionapi/ws/chanels/subscribe.py) · [Public event example](https://github.com/davidgjordan/ioption#usage)
+
 ## Authenticated chart and preparation validation (2026-10-13)
 
 Using an explicitly supplied account, the adapter authenticated and loaded a USD practice balance. EURUSD candle requests returned validated broker data for 60, 300, 900, 3600, and 86400 second intervals. These checks were read-only.
