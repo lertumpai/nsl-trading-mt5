@@ -14,7 +14,7 @@ from uuid import uuid4
 os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
 
 try:
-    from PySide6.QtCore import QDateTime, QItemSelectionModel, QObject, Qt, QTimer, Signal
+    from PySide6.QtCore import QDate, QDateTime, QItemSelectionModel, QObject, Qt, QTimer, Signal
     from PySide6.QtTest import QTest
     from PySide6.QtWidgets import QApplication, QFileDialog, QLineEdit, QMessageBox
 
@@ -27,6 +27,7 @@ except ModuleNotFoundError:
     QT_AVAILABLE = False
 
 from support import FIXTURE
+from test_opening_range import DAY, us_open_fixture
 
 from nsl_iqoption.credentials import CredentialStoreError, SavedLogin
 from nsl_iqoption.errors import BrokerError
@@ -46,6 +47,7 @@ from nsl_iqoption.models import (
     SessionState,
     SymbolCatalog,
 )
+from nsl_iqoption.opening_range import OpeningRangeStrategy
 from nsl_iqoption.protocol import expiration_for, parse_symbols
 from nsl_iqoption.replay_data import ReplayDataset
 
@@ -687,7 +689,7 @@ class ObserveFixtureClient(WatchFixtureClient):
         self.confirmed.append((active_id, capture))
         return CandleSeries(active_id, timeframe, closed[-count:], capture)
 
-    async def get_candles_between(self, active_id, timeframe, start_at, end_at, *, warmup_bars):
+    async def get_candles_between(self, active_id, timeframe, start_at, end_at, *, warmup_bars=0):
         self.check_thread()
         self.replay_ranges.append((active_id, timeframe, start_at, end_at))
         floor = start_at - timeframe * warmup_bars
@@ -1065,7 +1067,8 @@ class WatchlistDesktopTests(unittest.TestCase):
         page = self.window.plans_page
         self.wait_for(lambda: page.targets.count() == 1)
         self.assertEqual(
-            tuple(page.tabs.tabText(i) for i in range(page.tabs.count())), ("Plans", "Replay")
+            tuple(page.tabs.tabText(i) for i in range(page.tabs.count())),
+            ("Plans", "Replay", "5m Backtest"),
         )
         page.tabs.setCurrentIndex(1)
         self.assertEqual(page.plan_table.rowCount(), 0)
@@ -1247,6 +1250,73 @@ class WatchlistDesktopTests(unittest.TestCase):
         self.assertEqual(page.view.plans[0].name, "GBPUSD broker plan")
         self._playback_step(
             "Replay plotted the broker fixture's actual OHLC values without placing orders."
+        )
+
+    def test_us_open_replay_selects_new_york_date_compares_and_plots_trade_prices(self):
+        dataset, symbol, session, bars = us_open_fixture()
+
+        class USOpenFixtureClient(ObserveFixtureClient):
+            def __init__(self):
+                super().__init__()
+                self.feed_time = session.end + 60
+                self.replay_data = replace(
+                    self.replay_data, series={**self.replay_data.series, **dataset.series}
+                )
+                mapped = next(
+                    key for key, original in self.active_map.items() if original == symbol.active_id
+                )
+                self.catalog = replace(
+                    self.catalog, symbols=(*self.catalog.symbols, replace(symbol, active_id=mapped))
+                )
+
+        self.close_window()
+        self.open_window(client_type=USOpenFixtureClient, sign_in=False)
+        self.window.identifier.setText("fixture@example.invalid")
+        self.window.password.setText("fixture")
+        self.window.login_button.click()
+        self.wait_for(lambda: self.window.snapshot.state is SessionState.CONNECTED)
+        client = self.clients[-1]
+        self.window.navigation[PLANS_PAGE].click()
+        page = self.window.plans_page
+        self.wait_for(lambda: page.targets.count() > 0 and page.pending is None)
+        page.tabs.setCurrentIndex(1)
+        page.replay_period.setCurrentText("US Open · 2h")
+        page.symbol_search.setText("eurusd")
+        self.assertEqual(page.targets.count(), 1)
+        self.assertEqual(page.targets.currentData()[1], "EURUSD")
+        page.us_date.setDate(QDate(DAY.year, DAY.month, DAY.day))
+        self.assertIn("21:30–23:30 ICT", page.session_hint.text())
+        self.assertEqual(page.replay_strategy.currentText(), "Compare both")
+        page.run.click()
+        self.wait_for(lambda: page.report is not None and page.pending is None)
+        self.assertEqual(page.comparison.rowCount(), 2)
+        self.assertEqual(page.comparison.item(0, 4).text(), "-1.00")
+        self.assertEqual(page.comparison.item(1, 4).text(), "+0.90")
+        self.assertEqual(page.replay_chart.series.candles, bars)
+        self.assertEqual(page.replay_chart.opening_range.high, Decimal(101))
+        markers = page.replay_chart.replay_markers
+        self.assertEqual(markers[bars[3].end][0].price, Decimal("101.55"))
+        self.assertEqual(markers[bars[5].end][0].action, "Win")
+        QTest.mouseClick(
+            page.comparison.viewport(),
+            Qt.MouseButton.LeftButton,
+            pos=page.comparison.visualItemRect(page.comparison.item(0, 0)).center(),
+        )
+        self.wait_for(
+            lambda: page.report.strategy == OpeningRangeStrategy.PULLBACK and page.pending is None
+        )
+        self.assertEqual(page.replay_chart.replay_markers[bars[4].end][0].action, "Retest")
+        self.assertEqual(page.replay_chart.replay_markers[bars[8].end][0].price, Decimal("101.70"))
+        self.assertEqual(
+            client.replay_ranges,
+            [
+                (page.targets.currentData()[0], 300, session.start, session.end),
+                (page.targets.currentData()[0], 300, session.warmup_start, session.warmup_end),
+            ],
+        )
+        self.assertEqual(client.submissions, [])
+        self._playback_step(
+            "Compared US Open strategies on the same chart with priced entry and expiry markers."
         )
 
     def test_practice_auto_reviews_two_pairs_and_reconciles_after_stop(self):

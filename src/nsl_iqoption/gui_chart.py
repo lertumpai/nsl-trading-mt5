@@ -1,6 +1,7 @@
 """Dependency-light native OHLC chart, with hover, zoom, pan and indicators."""
 
 from datetime import UTC, datetime
+from zoneinfo import ZoneInfo
 
 from PySide6.QtCore import QPointF, QRectF, Qt
 from PySide6.QtGui import QColor, QPainter, QPainterPath, QPen
@@ -8,6 +9,19 @@ from PySide6.QtWidgets import QWidget
 
 from .chart_data import bollinger_bands, moving_average, relative_strength
 from .models import CandleSeries
+from .opening_range import OpeningRange
+from .replay import ReplayEvent
+
+BANGKOK = ZoneInfo("Asia/Bangkok")
+REPLAY_COLORS = {
+    "CALL": "#74ddae",
+    "PUT": "#f69b8f",
+    "Win": "#a7d5f2",
+    "Loss": "#efa5bf",
+    "Draw": "#e6c37a",
+    "Breakout": "#dbbcf2",
+    "Retest": "#ffc67a",
+}
 
 
 class PriceChart(QWidget):
@@ -27,7 +41,9 @@ class PriceChart(QWidget):
         self.hover_index: int | None = None
         self.expiration: int | None = None
         self.cutoff: int | None = None
-        self.replay_markers: dict[int, str] = {}
+        self.replay_markers: dict[int, list[ReplayEvent]] = {}
+        self.opening_range: OpeningRange | None = None
+        self.bangkok_time = False
         self.replay_focus: int | None = None
         self._plot = QRectF()
         self._shown = ()
@@ -41,6 +57,8 @@ class PriceChart(QWidget):
         self.hover_index = None
         self.expiration = self.cutoff = None
         self.replay_markers.clear()
+        self.opening_range = None
+        self.bangkok_time = False
         self.replay_focus = None
         self.update()
 
@@ -150,6 +168,15 @@ class PriceChart(QWidget):
         sma = moving_average(closes) if self.sma else []
         upper, lower = bollinger_bands(closes) if self.bands else ([], [])
         prices = [float(c.low) for c in shown] + [float(c.high) for c in shown]
+        opening = self.opening_range
+        if opening and shown[-1].end >= opening.ready_at:
+            prices.extend((float(opening.high), float(opening.low)))
+        prices.extend(
+            float(event.price)
+            for candle in shown
+            for event in self.replay_markers.get(candle.end, ())
+            if event.price is not None
+        )
         if self.bands:
             prices.extend(v for v in upper[start:end] + lower[start:end] if v is not None)
         low, high = min(prices), max(prices)
@@ -183,6 +210,22 @@ class PriceChart(QWidget):
 
         painter.save()
         painter.setClipRect(plot)
+        if opening and shown[-1].end >= opening.ready_at:
+            left = next((i for i, bar in enumerate(shown) if bar.start >= opening.start), 0)
+            right = next((i for i, bar in enumerate(shown) if bar.end >= opening.ready_at), 0)
+            bracket = QRectF(
+                x(left) - step / 2,
+                y(float(opening.high)),
+                (right - left + 1) * step,
+                y(float(opening.low)) - y(float(opening.high)),
+            )
+            if shown[0].start < opening.ready_at:
+                painter.fillRect(bracket, QColor(136, 161, 230, 45))
+            painter.setPen(QPen(QColor("#8ca6e8"), 1, Qt.PenStyle.DashLine))
+            for level, name in ((opening.high, "OR high"), (opening.low, "OR low")):
+                yy = y(float(level))
+                painter.drawLine(QPointF(x(left) - step / 2, yy), QPointF(plot.right(), yy))
+                painter.drawText(QPointF(plot.right() - 56, yy - 3), name)
         if self.chart_type == "Line":
             line(closes, "#65c6d7", width=2)
         else:
@@ -236,19 +279,8 @@ class PriceChart(QWidget):
                 xx = x(index)
                 painter.setPen(QPen(QColor("#e6c37a"), 1, Qt.PenStyle.DashLine))
                 painter.drawLine(QPointF(xx, plot.top()), QPointF(xx, plot.bottom()))
-            action = self.replay_markers.get(candle.end)
-            if action:
-                color = {
-                    "CALL": "#74ddae",
-                    "PUT": "#f69b8f",
-                    "Win": "#a7d5f2",
-                    "Loss": "#efa5bf",
-                    "Draw": "#e6c37a",
-                }[action]
-                yy = y(float(candle.high)) - 6
-                painter.setPen(QColor(color))
-                painter.setBrush(QColor(color))
-                painter.drawEllipse(QPointF(x(index), yy), 3.5, 3.5)
+            for marker in self.replay_markers.get(candle.end, ()):
+                self._draw_replay_marker(painter, marker, candle, x(index), step, y)
         selected = (
             shown[self.hover_index]
             if self.hover_index is not None and self.hover_index < len(shown)
@@ -264,7 +296,9 @@ class PriceChart(QWidget):
             xx = x(self.hover_index)
             painter.drawLine(QPointF(xx, plot.top()), QPointF(xx, plot.bottom()))
         for index in sorted({0, len(shown) // 2, len(shown) - 1}):
-            time = datetime.fromtimestamp(shown[index].start, UTC).astimezone()
+            time = datetime.fromtimestamp(shown[index].start, UTC).astimezone(
+                BANGKOK if self.bangkok_time else None
+            )
             text = time.strftime("%d %b" if self.series.timeframe >= 86400 else "%H:%M")
             painter.setPen(QColor("#94afb8"))
             painter.drawText(QRectF(x(index) - 22, plot.bottom() + 5, 55, 20), text)
@@ -280,9 +314,33 @@ class PriceChart(QWidget):
                 painter.drawText(QRectF(plot.right() + 8, yy - 8, 35, 16), str(level))
             line(relative_strength(closes), "#b6a0ef", mapper)
         painter.setPen(QColor("#94afb8"))
-        time = datetime.fromtimestamp(selected.start, UTC).astimezone().strftime("%d %b %H:%M %Z")
+        time = (
+            datetime.fromtimestamp(selected.start, UTC)
+            .astimezone(BANGKOK if self.bangkok_time else None)
+            .strftime("%d %b %H:%M %Z")
+        )
         painter.drawText(
             QRectF(12, self.height() - 24, self.width() - 24, 20),
             f"{time}  ·  {'Historical view' if self.offset else 'Latest candles'}",
         )
         painter.end()
+
+    def _draw_replay_marker(self, painter, event, candle, x, step, y):
+        color = QColor(REPLAY_COLORS[event.action])
+        painter.setPen(QPen(color, 1.6))
+        yy = y(float(event.price)) if event.price is not None else y(float(candle.high)) - 6
+        if event.action in ("CALL", "PUT"):
+            xx = x + step / 2 + 3
+            marker = QPainterPath()
+            marker.moveTo(xx, yy - 5)
+            marker.lineTo(xx + 5, yy)
+            marker.lineTo(xx, yy + 5)
+            marker.lineTo(xx - 5, yy)
+            marker.closeSubpath()
+            painter.fillPath(marker, color)
+        elif event.action in ("Win", "Loss", "Draw"):
+            painter.setBrush(Qt.BrushStyle.NoBrush)
+            painter.drawEllipse(QPointF(x + step / 2 - 3, yy), 4.5, 4.5)
+        else:
+            painter.setBrush(color)
+            painter.drawEllipse(QPointF(x, yy), 2.5, 2.5)

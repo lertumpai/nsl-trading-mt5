@@ -1,12 +1,14 @@
 """Local plan versions and replay results kept alongside the desktop journal."""
 
 import sqlite3
+from collections.abc import Sequence
 from dataclasses import asdict
 from decimal import Decimal
 from pathlib import Path
 from uuid import uuid4
 
 from .models import Candle, CandleSeries, Product
+from .opening_range import OpeningRange
 from .plans import PlanSettings, RiskLimits, Strategy, StrategyParameters, TradePlan
 from .protocol import dumps, loads
 from .replay import (
@@ -172,13 +174,18 @@ class PlanStore:
         return tuple(sorted(reports, key=lambda report: report.created_at, reverse=True))
 
     def save_trial(self, report: ReplayReport, candles: CandleSeries) -> None:
-        values = asdict(report)
-        events = values.pop("events")
+        self.save_trials((report,), candles)
+
+    def save_trials(self, reports: Sequence[ReplayReport], candles: CandleSeries) -> None:
+        chart = dumps(asdict(candles))
         with self._db:
-            self._db.execute(
-                "INSERT INTO replay_trials VALUES (?, ?, ?, ?)",
-                (report.run_id, dumps(values), dumps(events), dumps(asdict(candles))),
-            )
+            for report in reports:
+                values = asdict(report)
+                events = values.pop("events")
+                self._db.execute(
+                    "INSERT INTO replay_trials VALUES (?, ?, ?, ?)",
+                    (report.run_id, dumps(values), dumps(events), chart),
+                )
 
     def trial_candles(self, run_id: str) -> CandleSeries | None:
         row = self._db.execute("SELECT candles FROM replay_trials WHERE id=?", (run_id,)).fetchone()
@@ -205,7 +212,7 @@ class PlanStore:
             raise ValueError("The saved replay was not found.")
         summary, raw_events = row
         events = tuple(
-            ReplayEvent(**_decimals(event, "payout", "pnl")) for event in loads(raw_events)
+            ReplayEvent(**_decimals(event, "payout", "pnl", "price")) for event in loads(raw_events)
         )
         return _report(summary, events)
 
@@ -214,7 +221,7 @@ class PlanStore:
 
 
 def _decimals(values: dict, *keys: str) -> dict:
-    return {**values, **{key: Decimal(values[key]) for key in keys if values[key] is not None}}
+    return {**values, **{key: Decimal(values[key]) for key in keys if values.get(key) is not None}}
 
 
 def _settings(raw: str) -> PlanSettings:
@@ -238,4 +245,6 @@ def _report(raw: str, events: tuple[ReplayEvent, ...] = ()) -> ReplayReport:
         )
     )
     data["metrics"] = ReplayMetrics(**_decimals(data["metrics"], "coverage", "net_pnl", "drawdown"))
+    if data.get("opening_range") is not None:
+        data["opening_range"] = OpeningRange(**_decimals(data["opening_range"], "low", "high"))
     return ReplayReport(**data, events=events)

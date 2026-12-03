@@ -3,12 +3,22 @@
 import asyncio
 from collections.abc import Callable
 from dataclasses import dataclass, replace
+from datetime import date
+from decimal import Decimal
 from pathlib import Path
-from uuid import NAMESPACE_URL, uuid5
+from uuid import NAMESPACE_URL, uuid4, uuid5
 
-from .models import CandleSeries, Product
+from .models import CandleSeries, Product, Symbol
+from .opening_range import (
+    EXPIRY_MINUTES,
+    FRAME,
+    MIN_PAYOUT,
+    OpeningRangeSignals,
+    OpeningRangeStrategy,
+    USOpenSession,
+)
 from .plan_store import PlanStore
-from .plans import PlanSettings, Strategy, TradePlan
+from .plans import PlanSettings, RiskLimits, Strategy, TradePlan
 from .replay import ReplayCriteria, ReplayReport, ReplayStatus, ReplayWindow, run_replay
 from .replay_data import ReplayDataset
 
@@ -20,6 +30,7 @@ class RecordingMarket:
     expiries: tuple[int, ...]
     start: int | None = None
     end: int | None = None
+    otc: bool = False
 
 
 @dataclass(frozen=True)
@@ -46,10 +57,14 @@ class ReplayRequest:
 @dataclass(frozen=True)
 class ReplaySelection:
     market: tuple[str, str, Product]
-    strategy: Strategy
+    strategy: Strategy | OpeningRangeStrategy | None
     broker_history: bool
     from_at: int | None = None
     to_at: int | None = None
+    us_date: date | None = None
+
+    def us_session(self) -> USOpenSession | None:
+        return USOpenSession.for_date(self.us_date, self.market[1]) if self.us_date else None
 
 
 @dataclass(frozen=True)
@@ -79,6 +94,7 @@ class ReplayWorkspace:
                     market.expiries,
                     closed[0].start if closed else None,
                     closed[-1].end if closed else None,
+                    any(window.otc for window in market.windows),
                 )
             )
         return ReplayView(
@@ -106,6 +122,11 @@ class ReplayWorkspace:
         market = next((item for item in dataset.markets if item.key == selection.market), None)
         if market is None:
             raise ValueError("Choose a market available in the selected price source.")
+        session = selection.us_session()
+        if session is not None:
+            return await self._run_us_open(selection, dataset, market, session, progress)
+        if selection.strategy not in tuple(Strategy):
+            raise ValueError("Choose a strategy for the selected Replay window.")
         timeframe = min(size for active, size in dataset.series if active == market.active_id)
         expiry = min(market.expiries, default=1 if market.product is Product.TURBO else 15)
         settings = PlanSettings(*market.key, timeframe, expiry, selection.strategy)
@@ -141,6 +162,76 @@ class ReplayWorkspace:
             lambda step, count: progress(int(100 * step / count), plan.name),
         )
         self.store.save_trial(report, replace(candles, candles=chart))
+        return self.view()
+
+    async def _run_us_open(self, selection, dataset, market, session, progress) -> ReplayView:
+        if market.product is not Product.BINARY or any(window.otc for window in market.windows):
+            raise ValueError("US Open requires a regular Binary symbol.")
+        if EXPIRY_MINUTES not in market.expiries:
+            raise ValueError("This symbol has no recorded 15-minute Binary contract.")
+        candles = dataset.series.get((market.active_id, FRAME))
+        if candles is None:
+            raise ValueError("US Open requires closed 5-minute candles.")
+        chart = tuple(
+            bar
+            for bar in candles.candles
+            if session.start <= bar.start < bar.end <= min(session.end, candles.server_time)
+        )
+        if not chart:
+            raise ValueError("No closed candles were returned for this New York date.")
+
+        if selection.strategy is None:
+            strategies = tuple(OpeningRangeStrategy)
+        elif isinstance(selection.strategy, OpeningRangeStrategy):
+            strategies = (selection.strategy,)
+        else:
+            raise ValueError("Select an Opening Range strategy for US Open.")
+        comparison_id = uuid4().hex if len(strategies) > 1 else None
+        window = ReplayWindow(session.warmup_start, session.start, session.end)
+        dataset = replace(
+            dataset,
+            start=min(dataset.start, window.calibration_start),
+            end=max(dataset.end, session.end),
+        )
+        criteria = ReplayCriteria(
+            min_settled=100,
+            min_coverage=Decimal(95),
+            min_net_pnl=Decimal(0),
+            allow_candle_proxies=selection.broker_history,
+        )
+        settings = PlanSettings(
+            *market.key,
+            FRAME,
+            EXPIRY_MINUTES,
+            Strategy.PULLBACK,
+            risk=RiskLimits(
+                minimum_payout=MIN_PAYOUT,
+                max_open=1,
+                max_exposure=Decimal(1),
+                daily_loss=Decimal(2),
+            ),
+        )
+        warmup = tuple(bar for bar in candles.candles if bar.end <= candles.server_time)
+        reports = []
+        for index, strategy in enumerate(strategies):
+            trial_key = uuid5(NAMESPACE_URL, f"nsl:us-open:{market.key}:{strategy}").hex
+            plan = TradePlan(trial_key, f"{market.symbol} {strategy}", 1, settings)
+
+            def notify(step, total, *, ordinal=index, name=plan.name):
+                progress(int(100 * (ordinal + step / total) / len(strategies)), name)
+
+            report = await run_replay(
+                plan,
+                dataset,
+                window,
+                criteria,
+                notify,
+                opening=OpeningRangeSignals(strategy, session, warmup),
+            )
+            reports.append(replace(report, comparison_id=comparison_id))
+            if report.status is ReplayStatus.CANCELLED:
+                break
+        self.store.save_trials(reports, replace(candles, candles=chart))
         return self.view()
 
     def report_chart(self, run_id: str) -> ReplayChartResult:
@@ -200,3 +291,19 @@ class ReplayWorkspace:
             if report.status is ReplayStatus.CANCELLED:
                 break
         return self.view()
+
+
+async def load_us_open_history(client, symbol: Symbol, session: USOpenSession) -> ReplayDataset:
+    if symbol.product is not Product.BINARY or symbol.otc:
+        raise ValueError("US Open requires a regular Binary symbol.")
+    if EXPIRY_MINUTES * 60 not in symbol.expiration_seconds:
+        raise ValueError("This symbol has no 15-minute Binary contract.")
+    series = await client.get_candles_between(symbol.active_id, FRAME, session.start, session.end)
+    if not series.candles:
+        raise ValueError("IQ Option returned no candles for this New York date.")
+    if session.warmup_start < session.warmup_end:
+        warmup = await client.get_candles_between(
+            symbol.active_id, FRAME, session.warmup_start, session.warmup_end
+        )
+        series = replace(series, candles=(*warmup.candles, *series.candles))
+    return ReplayDataset.from_broker(series, symbol, contiguous_schedule=True)

@@ -19,9 +19,10 @@ from .plan_store import PlanStore
 from .practice import PracticeAuto
 from .replay import ReplayStatus
 from .replay_data import ReplayDataset
-from .replay_workspace import ReplayRequest, ReplaySelection, ReplayWorkspace
+from .replay_workspace import ReplayRequest, ReplaySelection, ReplayWorkspace, load_us_open_history
 from .technical import history_length
 from .transport import WebSocketTransport
+from .turbo_backtest import BacktestRequest, load_iq_recordings, run_backtest
 from .watchlist import WatchItem, WatchStore
 
 log = logging.getLogger(__name__)
@@ -506,7 +507,9 @@ class BrokerWorker(QThread):
                 if self._replay_task is not None and not self._replay_task.done():
                     raise ValueError("A replay is already running.")
                 request = payload["request"]
-                self._replay_task = asyncio.create_task(self._run_replay(request))
+                self._replay_task = asyncio.create_task(
+                    self._run_replay(request, payload.get("recordings", ()))
+                )
                 return None
         except (OSError, ValueError, KeyError, TypeError) as error:
             message = (
@@ -578,10 +581,24 @@ class BrokerWorker(QThread):
         )
         return started
 
-    async def _run_replay(self, request: ReplayRequest | ReplaySelection) -> None:
+    async def _run_replay(
+        self, request: ReplayRequest | ReplaySelection | BacktestRequest, recordings=()
+    ) -> None:
         workspace = self._replay_workspace
         try:
-            if isinstance(request, ReplaySelection):
+            if isinstance(request, BacktestRequest):
+                progress = self.replay_progress.emit
+                if recordings:
+                    datasets = await asyncio.to_thread(
+                        lambda: tuple(ReplayDataset.load(path) for path in recordings)
+                    )
+                else:
+                    datasets = await load_iq_recordings(
+                        self._client, request, lambda percent, name: progress(percent // 2, name)
+                    )
+                view = await asyncio.to_thread(run_backtest, request, datasets)
+                progress(100, "Report")
+            elif isinstance(request, ReplaySelection):
                 dataset = workspace.dataset
                 if request.broker_history:
                     catalog = self._client.cached_symbols()
@@ -602,13 +619,17 @@ class BrokerWorker(QThread):
                         raise BrokerError(
                             "REPLAY_MARKET", "Connect and select an IQ Option market."
                         )
-                    if request.from_at is not None and request.to_at is not None:
+                    session = request.us_session()
+                    if session is not None:
+                        dataset = await load_us_open_history(self._client, market, session)
+                    elif request.from_at is not None and request.to_at is not None:
                         candles = await self._client.get_candles_between(
                             market.active_id, 60, request.from_at, request.to_at, warmup_bars=32
                         )
+                        dataset = ReplayDataset.from_broker(candles, market)
                     else:
                         candles = await self._client.get_candles(market.active_id, 60, count=500)
-                    dataset = ReplayDataset.from_broker(candles, market)
+                        dataset = ReplayDataset.from_broker(candles, market)
                 view = await workspace.run_selection(request, dataset, self.replay_progress.emit)
             else:
                 plans = workspace.replay_targets(request)

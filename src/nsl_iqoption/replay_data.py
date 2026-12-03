@@ -46,20 +46,31 @@ class ReplayDataset:
     quotes: dict[str, dict[int, Decimal]]
     start: int
     end: int
+    news_events: tuple[int, ...] | None = None
 
     @classmethod
-    def from_broker(cls, series: CandleSeries, symbol: Symbol) -> "ReplayDataset":
+    def from_broker(
+        cls, series: CandleSeries, symbol: Symbol, *, contiguous_schedule: bool = False
+    ) -> "ReplayDataset":
         candles = tuple(candle for candle in series.candles if candle.end <= series.server_time)
         if len(candles) < 2:
             raise ValueError("IQ Option returned too few closed candles for Replay.")
         sealed = replace(series, candles=candles)
         # The broker returns candles, but supplies only current product metadata.
         # Apply it as a simulation assumption over the recorded historical interval.
+        intervals = [(candles[0].start, candles[-1].end)]
+        if contiguous_schedule:
+            intervals = []
+            for candle in candles:
+                if intervals and intervals[-1][1] == candle.start:
+                    intervals[-1] = intervals[-1][0], candle.end
+                else:
+                    intervals.append((candle.start, candle.end))
         simulated = replace(
             symbol,
             enabled=True,
             suspended=False,
-            schedule=((candles[0].start, candles[-1].end),),
+            schedule=tuple(intervals),
         )
         market = MarketRecording(symbol.active_id, symbol.symbol, symbol.product, (simulated,))
         digest = sha256(
@@ -109,6 +120,11 @@ class ReplayDataset:
                     raise ValueError("Quotes need unique positive timestamps and positive prices.")
                 prices[at] = value
             quotes[identifier(active)] = prices
+        news = data.get("news_events")
+        if news is not None and (
+            not isinstance(news, list) or any(type(at) is not int or at <= 0 for at in news)
+        ):
+            raise ValueError("Recorded news events need positive Unix timestamps.")
         return cls(
             sha256(raw).hexdigest(),
             data["source"],
@@ -118,6 +134,7 @@ class ReplayDataset:
             quotes,
             min(closes),
             max(closes),
+            tuple(sorted(set(news))) if news is not None else None,
         )
 
     def supports(self, plan: PlanSettings) -> bool:
@@ -158,7 +175,7 @@ def _market(record: dict) -> MarketRecording:
                 name,
                 name,
                 product,
-                name.endswith("-OTC"),
+                bool(record.get("otc", False)) or name.upper().endswith("-OTC"),
                 opened,
                 False,
                 ((start, end),),

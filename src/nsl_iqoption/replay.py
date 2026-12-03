@@ -3,12 +3,13 @@
 import asyncio
 from collections import deque
 from collections.abc import Callable
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from decimal import ROUND_HALF_UP, Decimal
 from enum import StrEnum
 from time import time
 from uuid import uuid4
 
+from .opening_range import STAGE_CODES, OpeningRange, OpeningRangeSignals
 from .plans import TradePlan
 from .replay_data import ReplayDataset
 from .risk import RiskSnapshot, check_risk
@@ -57,6 +58,7 @@ class ReplayEvent:
     expiry_at: int | None = None
     payout: Decimal | None = None
     pnl: Decimal | None = None
+    price: Decimal | None = None
 
 
 @dataclass(frozen=True)
@@ -94,6 +96,9 @@ class ReplayReport:
     reason: str
     metrics: ReplayMetrics
     events: tuple[ReplayEvent, ...]
+    opening_range: OpeningRange | None = None
+    comparison_id: str | None = None
+    us_open: bool = False
 
 
 @dataclass(frozen=True)
@@ -119,6 +124,8 @@ class Simulation:
         self.pending: list[SimulatedOrder] = []
         self.daily: dict[int, Decimal] = {}
         self.last_entry_at: int | None = None
+        self.last_settlement_at: int | None = None
+        self.entries = self.loss_streak = 0
         self.net = self.peak = self.drawdown = self.unsettled_stake = Decimal(0)
         self.evaluated = self.signals = self.skipped = self.estimated = self.unresolved = 0
         self.wins = self.losses = self.draws = 0
@@ -180,6 +187,8 @@ class Simulation:
                 outcome, pnl = "Loss", -order.stake
                 self.losses += 1
             self.net += pnl
+            self.last_settlement_at = order.expiry_at
+            self.loss_streak = self.loss_streak + 1 if pnl < 0 else 0
             day = order.expiry_at // 86_400
             self.daily[day] = self.daily.get(day, Decimal(0)) + pnl
             self.peak = max(self.peak, self.net)
@@ -194,6 +203,7 @@ class Simulation:
                     order.expiry_at,
                     order.payout,
                     pnl,
+                    exit_price,
                 )
             )
 
@@ -243,6 +253,8 @@ async def run_replay(
     window: ReplayWindow,
     criteria: ReplayCriteria,
     progress: Callable[[int, int], None] | None = None,
+    *,
+    opening: OpeningRangeSignals | None = None,
 ) -> ReplayReport:
     """Evaluate one frozen plan with an independent simulated account."""
     if not dataset.supports(plan.settings):
@@ -251,7 +263,8 @@ async def run_replay(
         raise ValueError("Choose a calibration start and an evaluation range within the recording.")
     settings = plan.settings
     frame = settings.timeframe
-    ticks = range(((window.start + frame - 1) // frame) * frame, window.end, frame)
+    first = window.start + frame if opening else ((window.start + frame - 1) // frame) * frame
+    ticks = range(first, window.end, frame)
     if len(ticks) > 100_000:
         raise ValueError("Select an evaluation range with at most 100,000 bars.")
     market = next(item for item in dataset.markets if item.key == settings.market_key)
@@ -263,13 +276,38 @@ async def run_replay(
     )
     status = None
     reason = ""
+    if opening and dataset.news_events is None:
+        sim.events.append(
+            ReplayEvent(
+                window.start,
+                "Info",
+                "CALENDAR_UNAVAILABLE",
+                "No historical news calendar. The news filter was not applied.",
+            )
+        )
     try:
         for step, at in enumerate(ticks, start=1):
             sim.settle(at)
             candle = bars.get(at)
             if candle is not None:
                 history.append(candle)
-            _evaluate_bar(sim, plan, market.at(at), history, at, window.end)
+            if opening:
+                signal = opening.evaluate(candle, at)
+                _record_decision(
+                    sim,
+                    plan,
+                    market.at(at),
+                    signal,
+                    at,
+                    window.end,
+                    opening=True,
+                    price=candle.close if candle else None,
+                    news_events=dataset.news_events,
+                )
+            else:
+                _record_decision(
+                    sim, plan, market.at(at), evaluate(settings, history, at), at, window.end
+                )
             if step == 1 or step % 32 == 0 or step == len(ticks):
                 if progress:
                     progress(step, len(ticks))
@@ -280,13 +318,21 @@ async def run_replay(
     metrics = sim.metrics(len(ticks))
     if status is None:
         status, reason = _outcome(metrics, criteria, sim.missing_evidence)
+        if opening and (criteria.allow_candle_proxies or dataset.news_events is None):
+            status = ReplayStatus.INSUFFICIENT
+            evidence = (
+                "Candle-based fills and current broker terms"
+                if criteria.allow_candle_proxies
+                else "Missing news calendar"
+            )
+            reason = f"{evidence}. Diagnostic results only. {reason}"
     return ReplayReport(
         uuid4().hex,
         plan.plan_id,
         plan.version,
         plan.name,
         settings.symbol,
-        settings.strategy.value,
+        opening.strategy.value if opening else settings.strategy.value,
         dataset.dataset_id,
         dataset.name,
         dataset.synthetic,
@@ -297,24 +343,40 @@ async def run_replay(
         reason,
         metrics,
         tuple(sim.events),
+        opening_range=opening.opening_range if opening else None,
+        us_open=opening is not None,
     )
 
 
-def _evaluate_bar(sim, plan, market, history, at: int, end: int) -> None:
+def _record_decision(
+    sim, plan, market, signal, at: int, end: int, *, opening=False, price=None, news_events=None
+) -> None:
     settings = plan.settings
-    signal = evaluate(settings, history, at)
     sim.evaluated += signal.ready
     if signal.direction is Direction.WAIT:
-        sim.events.append(ReplayEvent(at, "Wait", signal.code, signal.detail))
+        stage = STAGE_CODES.get(signal.code)
+        sim.events.append(
+            ReplayEvent(
+                at, stage or "Wait", signal.code, signal.detail, price=price if stage else None
+            )
+        )
         return
     sim.signals += 1
-    risk = check_risk(settings, market, sim.account(at), at)
+    account = sim.account(at)
+    if opening and market is not None:
+        # Compare a fixed 1R stake independently of the broker account's currency and minimum.
+        market = replace(market, min_stake=None, max_stake=None)
+    risk = check_risk(settings, market, account, at)
     detail = f"{signal.code}. {signal.detail} {risk.detail}"
     code = risk.code
     if risk.allowed:
         if risk.expiry_at > end:
             code, detail = "EXPIRY_OUTSIDE_WINDOW", f"{detail} Expiry is beyond the evaluation end."
-        else:
+        elif opening:
+            code, detail = _opening_risk(
+                sim, market, account, at, risk.expiry_at, news_events, detail
+            )
+        if code == "RISK_PASSED":
             entry, proxy = sim.quote(at, entry=True)
             if entry is not None:
                 sim.pending.append(
@@ -328,6 +390,7 @@ def _evaluate_bar(sim, plan, market, history, at: int, end: int) -> None:
                     )
                 )
                 sim.last_entry_at = at
+                sim.entries += 1
                 source = "Candle open proxy" if proxy else "Recorded quote"
                 sim.events.append(
                     ReplayEvent(
@@ -337,6 +400,7 @@ def _evaluate_bar(sim, plan, market, history, at: int, end: int) -> None:
                         f"{detail} {source} {entry}.",
                         risk.expiry_at,
                         market.payout_percent,
+                        price=entry,
                     )
                 )
                 return
@@ -358,3 +422,21 @@ def _evaluate_bar(sim, plan, market, history, at: int, end: int) -> None:
             market.payout_percent if market else None,
         )
     )
+
+
+def _opening_risk(sim, market, account, at, expiry, news_events, detail):
+    duration = expiry - at
+    if not 9 * 60 <= duration <= 16 * 60 or duration - market.purchase_cutoff < 3:
+        return (
+            "OR_EXPIRY_WINDOW",
+            f"{detail} Holding time {duration // 60}m or cutoff out of range.",
+        )
+    if news_events is not None and any(
+        at <= event + 600 and expiry >= event - 600 for event in news_events
+    ):
+        return "NEWS_WINDOW", f"{detail} Holding period overlaps a recorded news event."
+    if sim.entries >= 3 or sim.loss_streak >= 2 or sim.net - account.exposure - 1 < -2:
+        return "OR_SESSION_LIMIT", f"{detail} Session order or loss limit reached."
+    if sim.last_settlement_at is not None and at - sim.last_settlement_at < 900:
+        return "OR_COOLDOWN", f"{detail} Wait 15 minutes after settlement."
+    return "RISK_PASSED", f"{detail} Holding time {duration // 60}m."

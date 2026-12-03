@@ -24,6 +24,55 @@ class Signal:
     ready: bool = True
 
 
+BOLLINGER_WARMUP = 60
+
+
+def bollinger_rsi(candles: Sequence[Candle]) -> Signal:
+    """Bollinger (20, 2.5) and Wilder RSI (4, 80/20) with next-bar confirmation."""
+    if len(candles) < BOLLINGER_WARMUP or any(a.end != b.start for a, b in pairwise(candles)):
+        return Signal(Direction.WAIT, "DATA_GAP", "Need 60 contiguous closed candles.", False)
+    closes = [bar.close for bar in candles]
+    previous_rsi, setup_rsi = _last_rsi(closes[:-1])
+    setup_low, setup_high = _bands(closes[-21:-1])
+    low, high = _bands(closes[-20:])
+    setup, current = candles[-2:]
+    detail = f"Setup RSI {setup_rsi:.2f}, setup close {setup.close}, confirmation {current.close}."
+    if low < current.close < high:
+        if (
+            setup.close > setup_high
+            and previous_rsi <= 80 < setup_rsi
+            and current.close < current.open
+        ):
+            return Signal(Direction.PUT, "BOLLINGER_RSI_PUT", detail)
+        if (
+            setup.close < setup_low
+            and previous_rsi >= 20 > setup_rsi
+            and current.close > current.open
+        ):
+            return Signal(Direction.CALL, "BOLLINGER_RSI_CALL", detail)
+    return Signal(Direction.WAIT, "NO_BOLLINGER_RSI_REVERSAL", detail)
+
+
+def _bands(closes: Sequence[Decimal]) -> tuple[Decimal, Decimal]:
+    mean = sum(closes) / len(closes)
+    deviation = (sum((close - mean) ** 2 for close in closes) / len(closes)).sqrt()
+    width = Decimal("2.5") * deviation
+    return mean - width, mean + width
+
+
+def _last_rsi(closes: Sequence[Decimal]) -> tuple[Decimal, Decimal]:
+    period = 4
+    changes = [current - previous for previous, current in pairwise(closes)]
+    gain = sum(max(Decimal(0), change) for change in changes[:period]) / period
+    loss = sum(max(Decimal(0), -change) for change in changes[:period]) / period
+    values = []
+    for change in changes[period:]:
+        gain = (gain * (period - 1) + max(Decimal(0), change)) / period
+        loss = (loss * (period - 1) + max(Decimal(0), -change)) / period
+        values.append(100 * gain / (gain + loss) if gain + loss else Decimal(50))
+    return values[-2], values[-1]
+
+
 def history_length(plan: PlanSettings) -> int:
     params = plan.parameters
     return max(params.slow + 1, params.lookback + 2)

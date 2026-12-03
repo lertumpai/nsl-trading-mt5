@@ -38,6 +38,27 @@ Open **Plans → Replay**, search for a Binary symbol, choose **Pullback** or **
 
 Broker Replay estimates fills using candle open/close prices and the currently advertised product settings. IQ Option's candle response does not contain historical payout or tick-level fill evidence. The bundled **Local recording** is synthetic and works without an account. **Open JSON** accepts another recording in the [bundled format](src/nsl_iqoption/data/replay-demo.json).
 
+### Backtest the US Open 5-minute plan
+
+Open **Plans → 5m Backtest**, enter the FX symbols in priority order and set the New York dates. Use IQ Option history while connected, or open one or more recording JSON files. The input needs a non-OTC Turbo instrument and closed 300-second candles for each symbol. Optional exact quotes and `news_events` use Unix seconds. Run the backtest, then export the Markdown report and its decision and daily coverage CSVs.
+
+The [US Open trading plan](docs/us-open-5m-plan.md) uses Bollinger Bands + RSI, a shared three-symbol risk budget and a simulated 300-second contract at 85% payout. The [January–November 2026 report](reports/us-open-5m-2026-jan-nov.md) shows the assumptions, data sources and late-period results.
+
+Choose **Martingale · recover losses + $1** and enter the starting bankroll to test the same signals with $1 base stakes and payout-adjusted recovery stakes. The terminal equivalents are `--martingale --bankroll 200`. The [Martingale plan](docs/us-open-5m-martingale-plan.md) specifies the rounding and loss tracking, and the [year-to-date report](reports/us-open-5m-martingale-2026-ytd.md) records the largest stake, drawdown and decisions.
+
+Run both sets of saved recordings with the terminal command below. The comparison uses IQ Option candles alone.
+
+```sh
+.venv/bin/python -m nsl_iqoption.backtest_cli --from 2026-01-01 --to 2026-11-30 \
+  --recording .runtime/us-open-full-eurusd-2026.json \
+  --recording .runtime/us-open-full-gbpusd-2026.json \
+  --recording .runtime/us-open-full-usdjpy-2026.json \
+  --comparison-recording .runtime/us-open-iq-eurusd-2026.json \
+  --comparison-recording .runtime/us-open-iq-gbpusd-2026.json \
+  --comparison-recording .runtime/us-open-iq-usdjpy-2026.json \
+  --output reports/us-open-5m-2026-jan-nov.md
+```
+
 ### Run saved plans on IQ Option Practice
 
 1. Select an IQ Option **Practice** balance, then use **Plans → New plan** to choose a broker market, strategy, timeframe, expiry, and stake.

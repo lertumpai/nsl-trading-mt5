@@ -2,10 +2,11 @@
 
 from dataclasses import dataclass
 from decimal import Decimal
+from typing import Protocol
 
 from .errors import BrokerError
 from .models import Symbol
-from .plans import PlanSettings
+from .plans import RiskLimits
 from .protocol import expiration_for, validate_expiration
 
 
@@ -30,8 +31,16 @@ class RiskDecision:
         return self.code == "RISK_PASSED"
 
 
+class RiskSettings(Protocol):
+    @property
+    def risk(self) -> RiskLimits: ...
+
+    @property
+    def expiry_minutes(self) -> int: ...
+
+
 def check_risk(
-    plan: PlanSettings,
+    plan: RiskSettings,
     market: Symbol | None,
     account: RiskSnapshot,
     at: float,

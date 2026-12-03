@@ -1,13 +1,16 @@
 """Qt plan editor and offline replay workspace."""
 
 from dataclasses import replace
+from datetime import datetime, timedelta
 from decimal import Decimal
+from pathlib import Path
 from time import time
 
-from PySide6.QtCore import QDateTime, QSignalBlocker, Qt, QTimer, QTimeZone, Slot
+from PySide6.QtCore import QDate, QDateTime, QSignalBlocker, Qt, QTimer, QTimeZone, Slot
 from PySide6.QtWidgets import (
     QCheckBox,
     QComboBox,
+    QDateEdit,
     QDateTimeEdit,
     QDialog,
     QDoubleSpinBox,
@@ -25,6 +28,7 @@ from PySide6.QtWidgets import (
     QSpinBox,
     QTableWidgetItem,
     QTabWidget,
+    QTextBrowser,
     QVBoxLayout,
     QWidget,
 )
@@ -34,11 +38,15 @@ from .gui_practice import PracticePage
 from .gui_state import DesktopSnapshot, supported_minutes
 from .gui_widgets import button, card, label, table
 from .models import CHART_TIMEFRAMES, Product, SessionState
+from .opening_range import EXPIRY_MINUTES, FRAME, NEW_YORK, OpeningRangeStrategy, USOpenSession
 from .plans import PlanSettings, RiskLimits, Strategy, StrategyParameters, TradePlan
 from .replay import ReplayReport
 from .replay_workspace import RecordingMarket, ReplayChartResult, ReplaySelection, ReplayView
+from .turbo_backtest import DEFAULT_SYMBOLS, STARTING_FUNDS, BacktestReport, BacktestRequest
+from .turbo_report import render_report, write_report
 
 UTC = QTimeZone.utc()
+BANGKOK = QTimeZone(b"Asia/Bangkok")
 LOG_PAGE_SIZE = 200
 
 
@@ -91,6 +99,8 @@ class PlansPage(QWidget):
         self.view: ReplayView | None = None
         self.editing: TradePlan | None = None
         self.report: ReplayReport | None = None
+        self.backtest_report: BacktestReport | None = None
+        self.backtest_recordings: tuple[Path, ...] = ()
         self._replay_candles = None
         self.pending: str | None = None
         self.running = False
@@ -106,6 +116,7 @@ class PlansPage(QWidget):
         self.tabs = QTabWidget()
         self.tabs.addTab(self._plans_tab(), "Plans")
         self.tabs.addTab(self._replay_tab(), "Replay")
+        self.tabs.addTab(self._backtest_tab(), "5m Backtest")
         self.run_dialog = QDialog(self)
         self.run_dialog.setWindowTitle("Run plans on IQ Option Practice")
         self.run_dialog.resize(1150, 680)
@@ -226,10 +237,14 @@ class PlansPage(QWidget):
         self.favorite.clicked.connect(self._toggle_favorite)
         self.replay_strategy = QComboBox()
         self.replay_strategy.addItems([item.value for item in Strategy])
+        self.replay_period = QComboBox()
+        self.replay_period.addItem("Custom", False)
+        self.replay_period.addItem("US Open · 2h", True)
         for title, widget in (
             ("Price source", self.source),
             ("Search", self.symbol_search),
             ("Market", self.targets),
+            ("Session", self.replay_period),
             ("Strategy", self.replay_strategy),
         ):
             field = QVBoxLayout()
@@ -254,14 +269,33 @@ class PlansPage(QWidget):
         self._replay_zone = QTimeZone.systemTimeZone()
         self.replay_from = self._date_input("Replay start date and time")
         self.replay_to = self._date_input("Replay end date and time")
+        self.us_date = QDateEdit()
+        self.us_date.setAccessibleName("US Open trading date in New York")
+        self.us_date.setDisplayFormat("yyyy-MM-dd")
+        self.us_date.setCalendarPopup(True)
+        self.us_date.dateChanged.connect(self._us_session_hint)
+        self.us_inputs = QWidget()
+        us_dates = QHBoxLayout(self.us_inputs)
+        us_dates.setContentsMargins(0, 0, 0, 0)
+        us_dates.addWidget(label("New York date", "small"))
+        us_dates.addWidget(self.us_date)
+        self.session_hint = label("", "small")
+        us_dates.addWidget(self.session_hint)
+        self.us_inputs.hide()
+        self.custom_inputs = QWidget()
+        custom_dates = QHBoxLayout(self.custom_inputs)
+        custom_dates.setContentsMargins(0, 0, 0, 0)
+        custom_dates.addWidget(label("From", "small"))
+        custom_dates.addWidget(self.replay_from)
+        custom_dates.addWidget(label("To", "small"))
+        custom_dates.addWidget(self.replay_to)
+        custom_dates.addWidget(label(bytes(self._replay_zone.id()).decode(), "small"))
         filters.addWidget(self.favorites_only)
         filters.addWidget(self.favorite)
         filters.addStretch()
-        filters.addWidget(label("From", "small"))
-        filters.addWidget(self.replay_from)
-        filters.addWidget(label("To", "small"))
-        filters.addWidget(self.replay_to)
-        filters.addWidget(label(bytes(self._replay_zone.id()).decode(), "small"))
+        filters.addWidget(self.custom_inputs)
+        filters.addWidget(self.us_inputs)
+        self.replay_period.currentIndexChanged.connect(self._period_changed)
         content.addLayout(filters)
         self.progress = QProgressBar()
         self.progress.setMaximumHeight(10)
@@ -272,10 +306,35 @@ class PlansPage(QWidget):
         self.run_history.setAccessibleName("Saved replay reports")
         self.run_history.currentIndexChanged.connect(self._choose_report)
         content.addWidget(self.run_history)
+        self.comparison = table(
+            ["STRATEGY", "SIGNALS", "SKIP", "W / L / D", "NET (R)", "DRAWDOWN (R)"]
+        )
+        self.comparison.horizontalHeader().setFixedHeight(30)
+        self.comparison.horizontalHeader().setSectionResizeMode(QHeaderView.ResizeMode.Stretch)
+        self.comparison.verticalHeader().setDefaultSectionSize(27)
+        self.comparison.setFixedHeight(86)
+        self.comparison.setAccessibleName(
+            "Compare both Opening Range strategies; select a row to see its chart"
+        )
+        self.comparison.cellClicked.connect(self._choose_comparison)
+        self.comparison.hide()
+        content.addWidget(self.comparison)
+        body = QHBoxLayout()
+        body.setSpacing(14)
+        chart_panel = QVBoxLayout()
+        decision_panel = QVBoxLayout()
+        body.addLayout(chart_panel, 3)
+        body.addLayout(decision_panel, 2)
+        content.addLayout(body, 1)
         self.replay_chart = PriceChart()
         self.replay_chart.setAccessibleName("Replay candlesticks with trade markers")
         self.replay_chart.clear("Select a market and strategy, then run Replay.")
-        content.addWidget(self.replay_chart, 4)
+        chart_panel.addWidget(self.replay_chart, 1)
+        self.marker_legend = label(
+            "◆ Entry CALL/PUT     ○ Expiry     · Breakout/Retest     ┄ Opening range", "small"
+        )
+        self.marker_legend.hide()
+        chart_panel.addWidget(self.marker_legend)
         playback = QHBoxLayout()
         self.play = button("Play candles")
         self.play.clicked.connect(self._toggle_playback)
@@ -286,16 +345,16 @@ class PlansPage(QWidget):
         playback.addWidget(self.play)
         playback.addWidget(self.playhead, 1)
         playback.addWidget(self.play_position)
-        content.addLayout(playback)
+        chart_panel.addLayout(playback)
         self._play_timer = QTimer(self)
         self._play_timer.setInterval(180)
         self._play_timer.timeout.connect(self._next_candle)
         self.summary = label("", wrap=True)
-        content.addWidget(self.summary)
+        decision_panel.addWidget(self.summary)
         self.log = table(["TIME (UTC)", "ACTION", "DECISION", "EXPIRY (UTC)", "P/L"])
         self.log.itemSelectionChanged.connect(self._show_event)
-        self.log.setMaximumHeight(180)
-        content.addWidget(self.log, 2)
+        self.log.setMinimumHeight(140)
+        decision_panel.addWidget(self.log, 1)
         paging = QHBoxLayout()
         self.previous_log = button("Previous")
         self.previous_log.clicked.connect(lambda: self._change_log_page(-1))
@@ -306,14 +365,134 @@ class PlansPage(QWidget):
         paging.addWidget(self.next_log)
         paging.addWidget(self.log_page_label)
         paging.addStretch()
-        content.addLayout(paging)
+        decision_panel.addLayout(paging)
         self.detail = QPlainTextEdit()
         self.detail.setReadOnly(True)
         self.detail.setPlaceholderText("Select a decision to locate its candle.")
         self.detail.setMaximumHeight(58)
-        content.addWidget(self.detail)
+        decision_panel.addWidget(self.detail)
+        layout.addWidget(_scroll(panel), 1)
+        return page
+
+    def _backtest_tab(self) -> QWidget:
+        page = QWidget()
+        layout = QVBoxLayout(page)
+        panel, content = card()
+        form = QFormLayout()
+        self.backtest_symbols = QLineEdit(", ".join(DEFAULT_SYMBOLS))
+        form.addRow("FX symbols in priority order", self.backtest_symbols)
+        self.backtest_sizing = QComboBox()
+        self.backtest_sizing.addItem("Fixed stake", False)
+        self.backtest_sizing.addItem("Martingale · recover losses + $1", True)
+        form.addRow("Position sizing", self.backtest_sizing)
+        self.backtest_bankroll = _money(float(STARTING_FUNDS), 1, 1_000_000)
+        form.addRow("Starting bankroll", self.backtest_bankroll)
+        today = datetime.now(NEW_YORK).date()
+        self.backtest_from = QDateEdit(QDate(today.year, 1, 1))
+        self.backtest_to = QDateEdit(QDate(today.year, today.month, today.day))
+        for title, field in (
+            ("New York start date", self.backtest_from),
+            ("New York end date", self.backtest_to),
+        ):
+            field.setDisplayFormat("yyyy-MM-dd")
+            field.setCalendarPopup(True)
+            form.addRow(title, field)
+        self.backtest_input = QWidget()
+        self.backtest_input.setLayout(form)
+        content.addWidget(self.backtest_input)
+        content.addWidget(
+            label(
+                "Bollinger Bands + RSI · US Open 09:30–11:30 ET · 5-minute bars and simulated 5-minute expiry · 85% assumed payout",
+                "muted",
+                wrap=True,
+            )
+        )
+        buttons = QHBoxLayout()
+        self.backtest_pick = button("Open recordings…")
+        self.backtest_pick.clicked.connect(self._pick_backtest_recordings)
+        self.backtest_broker = button("Use IQ Option history")
+        self.backtest_broker.clicked.connect(lambda: self._set_backtest_recordings(()))
+        self.backtest_run = button("Run backtest", primary=True)
+        self.backtest_run.clicked.connect(self._start_backtest)
+        self.backtest_cancel = button("Cancel")
+        self.backtest_cancel.clicked.connect(lambda: self.worker.request("plans_replay_cancel"))
+        self.backtest_export = button("Export report…")
+        self.backtest_export.clicked.connect(self._export_backtest)
+        for widget in (
+            self.backtest_pick,
+            self.backtest_broker,
+            self.backtest_run,
+            self.backtest_cancel,
+            self.backtest_export,
+        ):
+            buttons.addWidget(widget)
+        buttons.addStretch()
+        content.addLayout(buttons)
+        self.backtest_source = label("IQ Option history", "muted", wrap=True)
+        content.addWidget(self.backtest_source)
+        self.backtest_progress = QProgressBar()
+        self.backtest_progress.setMaximumHeight(10)
+        content.addWidget(self.backtest_progress)
+        self.backtest_doc = QTextBrowser()
+        self.backtest_doc.setOpenExternalLinks(True)
+        self.backtest_doc.setAccessibleName("US Open backtest report")
+        content.addWidget(self.backtest_doc, 1)
         layout.addWidget(panel, 1)
         return page
+
+    def _set_backtest_recordings(self, paths: tuple[Path, ...]) -> None:
+        self.backtest_recordings = paths
+        self.backtest_source.setText(
+            ", ".join(path.name for path in paths) if paths else "IQ Option history"
+        )
+        self._controls()
+
+    def _pick_backtest_recordings(self) -> None:
+        paths, _ = QFileDialog.getOpenFileNames(
+            self, "Open backtest recordings", "", "JSON recordings (*.json)"
+        )
+        if paths:
+            self._set_backtest_recordings(tuple(map(Path, paths)))
+
+    def _start_backtest(self) -> None:
+        symbols = tuple(
+            symbol.strip().upper()
+            for symbol in self.backtest_symbols.text().split(",")
+            if symbol.strip()
+        )
+        try:
+            request = BacktestRequest(
+                self.backtest_from.date().toPython(),
+                self.backtest_to.date().toPython(),
+                symbols,
+                martingale=bool(self.backtest_sizing.currentData()),
+                starting_funds=_decimal(self.backtest_bankroll),
+            )
+        except ValueError as error:
+            self.message.setText(str(error))
+            return
+        self.running = self._request(
+            "plans_replay_start", request=request, recordings=self.backtest_recordings
+        )
+        if self.running:
+            self._pause_playback()
+            self.backtest_progress.setValue(0)
+            self.message.setText("Loading 5-minute candles and running the US Open backtest…")
+            self._controls()
+
+    def _export_backtest(self) -> None:
+        if self.backtest_report is None:
+            return
+        filename, _ = QFileDialog.getSaveFileName(
+            self, "Export backtest report", "us-open-5m.md", "Markdown (*.md)"
+        )
+        if filename:
+            try:
+                paths = write_report(Path(filename), (self.backtest_report,))
+            except OSError as error:
+                self.message.setText(f"Could not save the backtest report. {error.strerror}")
+            else:
+                self.message.setText(f"Backtest report and two CSVs saved in {paths[0].parent}.")
 
     def open(self) -> None:
         if self.view is None and self.pending is None:
@@ -355,6 +534,7 @@ class PlansPage(QWidget):
                         (s.active_id, s.symbol, s.product),
                         tuple(dict(CHART_TIMEFRAMES).values()),
                         supported_minutes(s),
+                        otc=s.otc,
                     )
                     for s in self.snapshot.symbols
                     if supported_minutes(s)
@@ -388,6 +568,14 @@ class PlansPage(QWidget):
                 favorite = (symbol.casefold(), product) in saved
                 if (
                     product is not Product.BINARY
+                    or (
+                        self.replay_period.currentData()
+                        and (
+                            market.otc
+                            or FRAME not in market.timeframes
+                            or EXPIRY_MINUTES not in market.expiries
+                        )
+                    )
                     or query not in symbol.casefold()
                     or (self.favorites_only.isChecked() and not favorite)
                 ):
@@ -407,6 +595,35 @@ class PlansPage(QWidget):
             source = "Synthetic demo" if self.view.synthetic else "Local recording"
             self.dataset.setText(f"{source} · {self.view.dataset_name}")
         self._replay_target_changed()
+
+    def _period_changed(self) -> None:
+        us_open = bool(self.replay_period.currentData())
+        self.custom_inputs.setVisible(not us_open)
+        self.us_inputs.setVisible(us_open)
+        self.replay_strategy.clear()
+        if us_open:
+            self.replay_strategy.addItem("Compare both")
+            self.replay_strategy.addItems([strategy.value for strategy in OpeningRangeStrategy])
+        else:
+            self.replay_strategy.addItems([strategy.value for strategy in Strategy])
+        self._replay_range_key = None
+        self._replay_markets()
+
+    def _us_session_hint(self) -> None:
+        market = self.targets.currentData()
+        if market is None:
+            self.session_hint.clear()
+            return
+        try:
+            session = USOpenSession.for_date(self.us_date.date().toPython(), market[1])
+        except ValueError as error:
+            self.session_hint.setText(str(error))
+        else:
+            start = QDateTime.fromSecsSinceEpoch(session.start, BANGKOK).toString("HH:mm")
+            end = QDateTime.fromSecsSinceEpoch(session.end, BANGKOK).toString("HH:mm")
+            self.session_hint.setText(
+                f"{start}–{end} ICT · {'New York FX' if session.fx else 'US cash open'}"
+            )
 
     def _date_input(self, name: str) -> QDateTimeEdit:
         editor = QDateTimeEdit()
@@ -439,8 +656,20 @@ class PlansPage(QWidget):
                     QDateTime.fromSecsSinceEpoch(bound, self._replay_zone),
                 )
                 editor.setDateTime(QDateTime.fromSecsSinceEpoch(at, self._replay_zone))
+            day = datetime.fromtimestamp(bound, NEW_YORK)
+            date = day.date()
+            if broker and (day.hour, day.minute) < (11, 30):
+                date -= timedelta(days=1)
+            while date.weekday() >= 5:
+                date -= timedelta(days=1)
+            self.us_date.setDate(QDate(date.year, date.month, date.day))
         if not self.targets.count():
-            self.targets.setPlaceholderText("No matching Binary symbols")
+            self.targets.setPlaceholderText(
+                "No regular Binary markets with 5m data"
+                if self.replay_period.currentData()
+                else "No matching Binary symbols"
+            )
+        self._us_session_hint()
         self._controls()
 
     def _toggle_favorite(self) -> None:
@@ -490,7 +719,18 @@ class PlansPage(QWidget):
         self.favorites_only.setEnabled(idle)
         self.replay_from.setEnabled(idle and market is not None)
         self.replay_to.setEnabled(idle and market is not None)
+        self.us_date.setEnabled(idle and market is not None)
+        self.comparison.setEnabled(idle)
         self.cancel.setEnabled(self.running and self.pending is None)
+        self.backtest_input.setEnabled(idle)
+        self.backtest_pick.setEnabled(idle)
+        self.backtest_broker.setEnabled(idle and bool(self.backtest_recordings))
+        self.backtest_run.setEnabled(
+            idle
+            and (bool(self.backtest_recordings) or self.snapshot.state is SessionState.CONNECTED)
+        )
+        self.backtest_cancel.setEnabled(self.running and self.pending is None)
+        self.backtest_export.setEnabled(idle and self.backtest_report is not None)
         self.run_history.setEnabled(idle and self.run_history.count() > 0)
         self.play.setEnabled(idle and self._replay_candles is not None)
         self.playhead.setEnabled(idle and self._replay_candles is not None)
@@ -672,18 +912,33 @@ class PlansPage(QWidget):
         market = self.targets.currentData()
         if market is None:
             return
-        start = self.replay_from.dateTime().toSecsSinceEpoch()
-        end = self.replay_to.dateTime().toSecsSinceEpoch()
-        if end <= start:
-            self.message.setText("The Replay end time must be after the start time.")
-            return
-        request = ReplaySelection(
-            market,
-            Strategy(self.replay_strategy.currentText()),
-            bool(self.source.currentData()),
-            start,
-            end,
-        )
+        broker = bool(self.source.currentData())
+        if self.replay_period.currentData():
+            strategy = (
+                OpeningRangeStrategy(self.replay_strategy.currentText())
+                if self.replay_strategy.currentIndex() > 0
+                else None
+            )
+            request = ReplaySelection(
+                market, strategy, broker, us_date=self.us_date.date().toPython()
+            )
+            try:
+                session = request.us_session()
+            except ValueError as error:
+                self.message.setText(str(error))
+                return
+            if broker and session.end > (self.snapshot.now() or time()):
+                self.message.setText("Select a finished US Open session.")
+                return
+        else:
+            start = self.replay_from.dateTime().toSecsSinceEpoch()
+            end = self.replay_to.dateTime().toSecsSinceEpoch()
+            if end <= start:
+                self.message.setText("The Replay end time must be after the start time.")
+                return
+            request = ReplaySelection(
+                market, Strategy(self.replay_strategy.currentText()), broker, start, end
+            )
         self.running = self._request("plans_replay_start", request=request)
         if self.running:
             self._pause_playback()
@@ -696,8 +951,43 @@ class PlansPage(QWidget):
         if run_id:
             self._request("plans_report", run_id=run_id)
 
+    def _choose_comparison(self, row: int, _column: int) -> None:
+        item = self.comparison.item(row, 0)
+        if item:
+            self.run_history.setCurrentIndex(
+                self.run_history.findData(item.data(Qt.ItemDataRole.UserRole))
+            )
+
+    def _show_comparison(self, report: ReplayReport) -> None:
+        peers = (
+            [item for item in self.view.reports if item.comparison_id == report.comparison_id]
+            if self.view and report.comparison_id
+            else []
+        )
+        self.comparison.setVisible(len(peers) > 1)
+        self.comparison.setRowCount(len(peers))
+        for row, peer in enumerate(
+            sorted(peers, key=lambda item: item.strategy != OpeningRangeStrategy.PULLBACK)
+        ):
+            m = peer.metrics
+            for column, value in enumerate(
+                (
+                    peer.strategy,
+                    m.signals,
+                    m.skipped,
+                    f"{m.wins} / {m.losses} / {m.draws}",
+                    f"{m.net_pnl:+.2f}",
+                    f"{m.drawdown:.2f}",
+                )
+            ):
+                self.comparison.setItem(row, column, QTableWidgetItem(str(value)))
+            self.comparison.item(row, 0).setData(Qt.ItemDataRole.UserRole, peer.run_id)
+            if peer.run_id == report.run_id:
+                self.comparison.selectRow(row)
+
     @Slot(int, str)
     def _progress(self, percent: int, name: str) -> None:
+        self.backtest_progress.setValue(percent)
         self.progress.setValue(percent)
         self.message.setText(f"Replaying {name}…")
 
@@ -747,6 +1037,8 @@ class PlansPage(QWidget):
 
     def _show_report(self, result: ReplayChartResult) -> None:
         report = self.report = result.report
+        self._show_comparison(report)
+        self.marker_legend.setVisible(report.us_open)
         self._pause_playback()
         self._replay_candles = result.candles if result.candles and result.candles.candles else None
         if self._replay_candles is not None:
@@ -755,11 +1047,12 @@ class PlansPage(QWidget):
                 self.playhead.setRange(1, length)
                 self.playhead.setValue(length)
             self.replay_chart.reset_view()
-            self.replay_chart.replay_markers = {
-                event.at: event.action
-                for event in report.events
-                if event.action in ("CALL", "PUT", "Win", "Loss", "Draw")
-            }
+            self.replay_chart.opening_range = report.opening_range
+            self.replay_chart.bangkok_time = report.us_open
+            self.replay_chart.replay_markers = {}
+            for event in report.events:
+                if event.action in ("CALL", "PUT", "Win", "Loss", "Draw", "Breakout", "Retest"):
+                    self.replay_chart.replay_markers.setdefault(event.at, []).append(event)
             self._seek(length)
         else:
             self.play_position.clear()
@@ -768,20 +1061,38 @@ class PlansPage(QWidget):
         metrics = report.metrics
         evidence = "Synthetic recording" if report.synthetic else "Recorded data"
         stamp = "yyyy-MM-dd HH:mm:ss"
-        dates = f"{_utc(report.window.start, stamp)} – {_utc(report.window.end, stamp)} UTC"
+        dates = f"{self._report_time(report.window.start, 'yyyy-MM-dd HH:mm')} – {self._report_time(report.window.end, 'HH:mm' if report.us_open else 'yyyy-MM-dd HH:mm')}"
         criteria = report.criteria
-        self.summary.setText(
-            f"{report.status} · {evidence} · {report.dataset_name}\n{report.reason}\n{dates}\n"
-            f"Signals {metrics.signals} · Skipped {metrics.skipped} · Settled {metrics.settled} · Unresolved {metrics.unresolved}\n"
-            f"Net P/L {metrics.net_pnl} · Drawdown {metrics.drawdown} · Coverage {metrics.coverage:.2f}% · Estimated settlements {metrics.estimated_settlements}"
-        )
+        if report.us_open:
+            estimate = (
+                "Candle proxy · current product settings"
+                if criteria.allow_candle_proxies
+                else evidence
+            )
+            self.summary.setText(
+                f"{report.status} · {estimate}\n{dates}\n"
+                f"Signals {metrics.signals} · Skipped {metrics.skipped} · Settled {metrics.settled}\n"
+                f"Net P/L {metrics.net_pnl:+.2f} R · Drawdown {metrics.drawdown:.2f} R · Coverage {metrics.coverage:.0f}%"
+            )
+        else:
+            self.summary.setText(
+                f"{report.status} · {evidence} · {report.dataset_name}\n{report.reason}\n{dates}\n"
+                f"Signals {metrics.signals} · Skipped {metrics.skipped} · Settled {metrics.settled} · Unresolved {metrics.unresolved}\n"
+                f"Net P/L {metrics.net_pnl} · Drawdown {metrics.drawdown} · Coverage {metrics.coverage:.2f}% · Estimated settlements {metrics.estimated_settlements}"
+            )
         self.summary.setToolTip(
-            f"Calibration starts {_utc(report.window.calibration_start, stamp)} UTC.\n"
+            f"{report.reason}\nCalibration starts {_utc(report.window.calibration_start, stamp)} UTC.\n"
             f"Win {metrics.wins} · Loss {metrics.losses} · Draw {metrics.draws}\n"
             f"Criteria: ≥ {criteria.min_settled} settlements, ≥ {criteria.min_coverage}% coverage, "
             f"net P/L ≥ {criteria.min_net_pnl}, drawdown ≤ {criteria.max_drawdown}."
         )
         self._render_log()
+
+    def _report_time(self, at: int, fmt: str) -> str:
+        zone = BANGKOK if self.report.us_open else UTC
+        return QDateTime.fromSecsSinceEpoch(at, zone).toString(fmt) + (
+            " ICT" if self.report.us_open else " UTC"
+        )
 
     def _pause_playback(self) -> None:
         self._play_timer.stop()
@@ -814,7 +1125,7 @@ class PlansPage(QWidget):
         self.replay_chart.replay_focus = None
         self.replay_chart.set_series(replace(self._replay_candles, candles=candles))
         self.play_position.setText(
-            f"{count}/{len(self._replay_candles.candles)} · {_utc(candles[-1].end, 'HH:mm:ss')} UTC"
+            f"{count}/{len(self._replay_candles.candles)} · {self._report_time(candles[-1].end, 'HH:mm:ss')}"
         )
 
     def _change_log_page(self, delta: int) -> None:
@@ -826,15 +1137,18 @@ class PlansPage(QWidget):
         events = self.report.events
         start = self.log_page * LOG_PAGE_SIZE
         current = events[start : start + LOG_PAGE_SIZE]
+        self.log.setHorizontalHeaderLabels(["TIME", "ACTION", "DECISION", "EXPIRY", "P/L"])
         with QSignalBlocker(self.log):
             self.log.clearSelection()
             self.log.setRowCount(len(current))
             for row, event in enumerate(current):
                 values = (
-                    _utc(event.at, "MM-dd HH:mm:ss"),
+                    self._report_time(event.at, "MM-dd HH:mm:ss"),
                     event.action,
                     event.code,
-                    _utc(event.expiry_at, "HH:mm:ss") if event.expiry_at is not None else "—",
+                    self._report_time(event.expiry_at, "HH:mm:ss")
+                    if event.expiry_at is not None
+                    else "—",
                     str(event.pnl) if event.pnl is not None else "—",
                 )
                 for col, value in enumerate(values):
@@ -877,12 +1191,17 @@ class PlansPage(QWidget):
             self._update_view(value, show_latest=operation == "plans_replay_done")
         elif isinstance(value, ReplayChartResult):
             self._show_report(value)
+        elif isinstance(value, BacktestReport):
+            self.backtest_report = value
+            self.backtest_doc.setMarkdown(render_report((value,)))
         if error:
             self.message.setText(error[1])
         elif operation == "plans_save":
             self.message.setText("Plan saved.")
         elif operation == "plans_archive":
             self.message.setText("Plan deleted. Its history remains available.")
+        elif isinstance(value, BacktestReport):
+            self.message.setText("Backtest finished. You can export its report and CSVs.")
         elif operation == "plans_replay_done":
             self.message.setText(
                 "Replay finished. Select any saved report to inspect its decisions."
