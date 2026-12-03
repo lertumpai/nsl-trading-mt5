@@ -78,6 +78,14 @@ def ticket_input(symbol: Symbol, amount: str, minutes: int, direction: str) -> O
         raise BrokerError("INVALID_AMOUNT", "Enter a decimal stake amount.") from None
     if not stake.is_finite() or stake <= 0:
         raise BrokerError("INVALID_AMOUNT", "Enter a positive stake amount.")
+    if symbol.min_stake is not None and stake < symbol.min_stake:
+        raise BrokerError(
+            "INVALID_AMOUNT", f"Minimum stake for this product is {symbol.min_stake}."
+        )
+    if symbol.max_stake is not None and stake > symbol.max_stake:
+        raise BrokerError(
+            "INVALID_AMOUNT", f"Maximum stake for this product is {symbol.max_stake}."
+        )
     if minutes not in supported_minutes(symbol):
         raise BrokerError("INVALID_EXPIRATION", "Select an available duration for this product.")
     if direction not in ("call", "put"):

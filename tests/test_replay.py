@@ -169,6 +169,16 @@ class ReplayTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(reopened.plans(), (revised,))
         self.assertEqual(reopened.read_run(report.run_id), report)
         self.assertEqual(reopened.recent_runs()[0].plan_version, 1)
+        with self.assertRaises(ValueError):
+            reopened.archive_plan(revised.plan_id, expected_version=1)
+        reopened.archive_plan(revised.plan_id, expected_version=2)
+        self.assertEqual(reopened.plans(), ())
+        self.assertEqual(reopened.read_run(report.run_id), report)
+        self.assertEqual(reopened.version_settings(saved.plan_id, 1), saved.settings)
+        with self.assertRaises(ValueError):
+            reopened.save_plan(
+                "Deleted", revised.settings, plan_id=revised.plan_id, expected_version=2
+            )
 
     async def test_duplicate_candles_are_rejected_on_import(self):
         contents = (

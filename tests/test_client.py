@@ -45,6 +45,53 @@ class ClientTests(unittest.IsolatedAsyncioTestCase):
             OrderInput("EURUSD-OTC", Product.TURBO, "call", amount, 1), **kwargs
         )
 
+    async def test_binary_order_balance_updates_on_accept_and_settlement(self):
+        base = 2_000_000_000 // 900 * 900
+        self.broker.server_time_ms = (base + 700) * 1000
+        self.broker.catalog["binary"]["actives"]["76"]["minimal_bet"] = "30"
+        self.broker.debit_balance_on_order = True
+        await self.login()
+        updates = asyncio.Queue()
+        self.client.on_balances_changed = lambda: updates.put_nowait(
+            {balance.id: balance.amount for balance in self.client.balances}
+        )
+        order = await self.client.prepare_order(
+            OrderInput("76", Product.BINARY, "call", Decimal(30), 15)
+        )
+        self.assertEqual(order.expiration, base + 1800)
+        accepted = await self.client.submit_order(order.local_id)
+        self.assertEqual(accepted.state, OrderState.ACCEPTED)
+        (sent,) = self.broker.orders
+        self.assertEqual(sent["msg"]["body"]["option_type_id"], 1)
+        self.assertEqual(sent["msg"]["body"]["expired"], order.expiration)
+        self.assertEqual(
+            await asyncio.wait_for(updates.get(), 1), {"10": Decimal(70), "20": Decimal(50)}
+        )
+
+        result = self.broker.position(sent)
+        result.update(close_profit="55.2", pnl="25.2")
+        self.broker.history.append(result)
+        self.broker.balances[0]["amount"] = "125.20"
+        for ws in tuple(self.broker.sockets):
+            await self.broker.reply(ws, "portfolio.position-changed", result)
+        self.assertEqual(
+            await asyncio.wait_for(updates.get(), 1), {"10": Decimal("125.20"), "20": Decimal(50)}
+        )
+        settled = self.client.journal.get(order.local_id)
+        self.assertEqual(
+            (settled.state, settled.net_profit), (OrderState.SETTLED, Decimal("25.20"))
+        )
+        self.assertEqual(len(self.broker.orders), 1)
+
+    async def test_balance_poll_recovers_when_push_event_is_missing(self):
+        with patch("nsl_iqoption.client.BALANCE_POLL_SECONDS", 0.1):
+            await self.login()
+            changed = asyncio.Event()
+            self.client.on_balances_changed = changed.set
+            self.broker.balances[0]["amount"] = "91"
+            await asyncio.wait_for(changed.wait(), 1)
+            self.assertEqual(self.client.balances[0].amount, Decimal(91))
+
     async def test_login_requires_profile_and_balances(self):
         session = await self.login()
         self.assertEqual(session.user_id, "123")
@@ -232,6 +279,25 @@ class ClientTests(unittest.IsolatedAsyncioTestCase):
         }
         with self.assertRaises(BrokerError):
             await self.client.get_candles("76", 60)
+        self.assertEqual(self.broker.orders, [])
+
+    async def test_historical_candles_page_by_requested_dates_without_a_boundary_gap(self):
+        self.broker.full_candle_pages = True
+        await self.login()
+        end = 2_000_000_000 // 60 * 60 - 600
+        start = end - 510 * 60
+        series = await self.client.get_candles_between("76", 60, start, end, warmup_bars=5)
+        self.assertEqual(series.server_time, end)
+        self.assertEqual(
+            tuple(bar.start for bar in series.candles), tuple(range(start - 300, end, 60))
+        )
+        requests = [
+            entry["msg"]["body"]
+            for entry in self.broker.requests
+            if isinstance(entry.get("msg"), dict) and entry["msg"].get("name") == "get-candles"
+        ]
+        self.assertEqual([request["to"] for request in requests], [end, end - 500 * 60])
+        self.assertTrue(all(request["count"] <= 500 for request in requests))
         self.assertEqual(self.broker.orders, [])
 
     async def test_candle_subscription_routes_valid_updates_and_unsubscribes(self):

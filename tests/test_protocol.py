@@ -103,11 +103,12 @@ class ProtocolTests(unittest.TestCase):
         self.assertEqual(expiration_for(self.turbo, 1, base + 30), base + 120)
         self.assertEqual(expiration_for(self.turbo, 1, base + 31), base + 120)
 
-    def test_binary_cutoff_rejects_instead_of_substituting(self):
+    def test_new_binary_quote_uses_next_slot_but_frozen_expiry_cannot_move(self):
         base = 2_000_000_000 // 900 * 900
         self.assertEqual(expiration_for(self.binary, 15, base + 100), base + 900)
+        self.assertEqual(expiration_for(self.binary, 15, base + 700), base + 1800)
         with self.assertRaises(BrokerError):
-            expiration_for(self.binary, 15, base + 700)
+            validate_expiration(self.binary, base + 900, base + 700)
 
     def test_non_metadata_duration_rejected(self):
         with self.assertRaises(BrokerError):

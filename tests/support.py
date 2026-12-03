@@ -3,6 +3,7 @@
 import asyncio
 import time
 from copy import deepcopy
+from decimal import Decimal
 from pathlib import Path
 
 from aiohttp import web
@@ -22,8 +23,10 @@ class FakeBroker:
         ]
         self.catalog = deepcopy(FIXTURE)
         self.order_action = "accept"
+        self.debit_balance_on_order = False
         self.orders = []
         self.candle_response = None
+        self.full_candle_pages = False
         self.history = []
         self.requests = []
         self.auth_ok = True
@@ -71,6 +74,14 @@ class FakeBroker:
 
     async def reply(self, ws, name, msg, request_id=""):
         await ws.send_str(dumps({"name": name, "msg": msg, "request_id": request_id}))
+
+    async def balance_event(
+        self, balance_id: int, amount: Decimal, *, event="internal-billing.balance-changed"
+    ):
+        balance = next(item for item in self.balances if item["id"] == balance_id)
+        balance["amount"] = str(amount)
+        for ws in tuple(self.sockets):
+            await self.reply(ws, event, {"id": balance_id, "amount": amount})
 
     def position(self, order, broker_id="10001", *, closed=True):
         body = order["msg"]["body"]
@@ -126,7 +137,8 @@ class FakeBroker:
                         await self.reply(ws, "balances", self.balances, rid)
                     elif name == "get-candles":
                         size = body["size"]
-                        start = (body["to"] // size - 1) * size
+                        end = body["to"] // size * size
+                        count = body["count"] if self.full_candle_pages else 1
                         candles = {
                             "candles": [
                                 {
@@ -138,6 +150,7 @@ class FakeBroker:
                                     "min": "1.09",
                                     "volume": 12,
                                 }
+                                for start in range(end - count * size, end, size)
                             ]
                         }
                         await self.reply(
@@ -220,6 +233,14 @@ class FakeBroker:
                             self.tasks.add(task)
                             task.add_done_callback(self.tasks.discard)
                         else:
+                            if self.debit_balance_on_order:
+                                balance_id = body["user_balance_id"]
+                                balance = next(
+                                    item for item in self.balances if item["id"] == balance_id
+                                )
+                                await self.balance_event(
+                                    balance_id, Decimal(balance["amount"]) - Decimal(body["price"])
+                                )
                             await self.reply(ws, "result", True, rid)
                             await self.reply(ws, "option", {"id": broker_id}, rid)
         finally:

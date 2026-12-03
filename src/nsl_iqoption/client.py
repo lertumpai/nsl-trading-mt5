@@ -45,6 +45,8 @@ from .protocol import (
 from .transport import WebSocketTransport
 
 log = logging.getLogger(__name__)
+BALANCE_POLL_SECONDS = 3
+BALANCE_EVENT_INTERVAL = 0.25
 
 
 class IQOptionClient:
@@ -67,13 +69,16 @@ class IQOptionClient:
         self._catalog_at = 0.0
         self._catalog_mono = 0.0
         self._catalog_lock = asyncio.Lock()
+        self._balance_lock = asyncio.Lock()
         self._trade_lock = asyncio.Lock()
         self._closing = True
         self._reconnect_task: asyncio.Task | None = None
         self._refresh_task: asyncio.Task | None = None
         self._payout_task: asyncio.Task | None = None
         self._catalog_generation = 0
-        self._balance_dirty = False
+        self._balance_refresh_task: asyncio.Task | None = None
+        self._balance_wakeup = asyncio.Event()
+        self.on_balances_changed: Callable[[], None] | None = None
         self._candle_listeners: dict[
             tuple[str, int], tuple[Callable[[CandleUpdate], None], asyncio.Event]
         ] = {}
@@ -99,6 +104,9 @@ class IQOptionClient:
             practices = [b for b in self.balances if b.mode == "practice"]
             self.selected_balance_id = practices[0].id if practices else None
             self._refresh_task = asyncio.create_task(self._refresh_loop(), name="iqoption-refresh")
+            self._balance_refresh_task = asyncio.create_task(
+                self._balance_refresh_loop(), name="iqoption-balances"
+            )
             return Session(self.user_id, self.selected_balance_id, self.state)
         except BaseException as error:
             await self.logout()
@@ -127,19 +135,26 @@ class IQOptionClient:
         await self._subscribe()
 
     async def _load_balances(self) -> list[Balance]:
-        raw = await self.transport.request(
-            message(
-                "get-balances", "1.0", {"types_ids": [1, 4, 2], "tournaments_statuses_ids": [3, 2]}
-            ),
-            expected={"balances", "result"},
-        )
-        self.balances = parse_balances(raw)
-        self._balance_dirty = False
-        if self.selected_balance_id and not any(
-            b.id == self.selected_balance_id for b in self.balances
-        ):
-            self.selected_balance_id = None
-        return self.balances
+        async with self._balance_lock:
+            raw = await self.transport.request(
+                message(
+                    "get-balances",
+                    "1.0",
+                    {"types_ids": [1, 4, 2], "tournaments_statuses_ids": [3, 2]},
+                ),
+                expected={"balances", "result"},
+            )
+            balances = parse_balances(raw)
+            changed = balances != self.balances
+            self.balances = balances
+            if self.selected_balance_id and not any(
+                b.id == self.selected_balance_id for b in balances
+            ):
+                self.selected_balance_id = None
+                changed = True
+            if changed and self.on_balances_changed is not None:
+                self.on_balances_changed()
+            return balances
 
     async def _subscribe(self) -> None:
         subscriptions = [("internal-billing.balance-changed", "1.0", {})]
@@ -187,7 +202,7 @@ class IQOptionClient:
         return await self._load_balances()
 
     async def get_candles(
-        self, active_id: str, timeframe: int = 60, *, count: int = 120
+        self, active_id: str, timeframe: int = 60, *, count: int = 120, end_at: int | None = None
     ) -> CandleSeries:
         """Read price history for an account-listed active, independently of trade expiry."""
         self._require_connection()
@@ -201,6 +216,9 @@ class IQOptionClient:
         if not any(symbol.active_id == active_id for symbol in self._symbols):
             raise BrokerError("SYMBOL_UNAVAILABLE", "Select a symbol from the broker catalog.")
         now = self.transport.clock.now()
+        if end_at is not None and (type(end_at) is not int or not 0 < end_at <= now):
+            raise BrokerError("INVALID_INPUT", "Choose a historical end time before broker time.")
+        requested_at = int(now) if end_at is None else end_at
         raw = await self.transport.request(
             message(
                 "get-candles",
@@ -208,7 +226,7 @@ class IQOptionClient:
                 {
                     "active_id": int(active_id),
                     "size": timeframe,
-                    "to": int(now),
+                    "to": requested_at,
                     "count": count,
                     "split_normalization": True,
                 },
@@ -216,9 +234,40 @@ class IQOptionClient:
             expected={"candles", "result"},
         )
         candles = parse_candles(raw, timeframe)
-        if any(c.start > now or c.end > now + timeframe for c in candles):
+        if any(c.start > requested_at or c.end > requested_at + timeframe for c in candles):
             raise BrokerError("PROTOCOL_UNSUPPORTED", "Broker returned future candle times.")
         return CandleSeries(active_id, timeframe, candles[-count:], now)
+
+    async def get_candles_between(
+        self, active_id: str, timeframe: int, start_at: int, end_at: int, *, warmup_bars: int = 0
+    ) -> CandleSeries:
+        """Page backwards through a requested interval, keeping preceding closed bars for warm-up."""
+        self._require_connection()
+        now = self.transport.clock.now()
+        if timeframe not in dict(CHART_TIMEFRAMES).values() or (
+            type(start_at) is not int or type(end_at) is not int or not 0 < start_at < end_at <= now
+        ):
+            raise BrokerError("INVALID_INPUT", "Choose a valid historical start and end time.")
+        if (end_at - start_at) // timeframe > 100_000:
+            raise BrokerError("INVALID_INPUT", "Select a range with at most 100,000 bars.")
+        floor = max(1, start_at - warmup_bars * timeframe)
+        cursor = end_at
+        merged = {}
+        while cursor > floor:
+            count = min(500, (cursor - floor) // timeframe + 2)
+            page = await self.get_candles(active_id, timeframe, count=count, end_at=cursor)
+            if not page.candles:
+                break
+            merged.update(
+                (bar.start, bar) for bar in page.candles if floor <= bar.start and bar.end <= end_at
+            )
+            previous_page_end = page.candles[0].start
+            if previous_page_end >= cursor:
+                break
+            cursor = previous_page_end
+        return CandleSeries(
+            identifier(active_id), timeframe, tuple(merged[key] for key in sorted(merged)), end_at
+        )
 
     async def listen_candles(
         self, active_id: str, timeframe: int, receive: Callable[[CandleUpdate], None]
@@ -654,7 +703,7 @@ class IQOptionClient:
                 return current
             if current.broker_id and current.broker_id != broker_id:
                 return self._unknown(current)
-            self._balance_dirty = True
+            self._balance_wakeup.set()
             return self.journal.save(
                 replace(
                     current,
@@ -802,7 +851,7 @@ class IQOptionClient:
         gross = decimal(position.get("close_profit"), optional=True)
         net = decimal(position.get("pnl"), optional=True)
         # Preserve unknown payout semantics; never substitute a guessed result.
-        self._balance_dirty = True
+        self._balance_wakeup.set()
         return self.journal.save(
             replace(
                 current,
@@ -816,13 +865,13 @@ class IQOptionClient:
         )
 
     def _on_event(self, envelope: dict) -> None:
-        name = envelope.get("name")
+        name = str(envelope.get("name", "")).rsplit(".", 1)[-1]
         payload = envelope.get("msg")
         if name == "candle-generated":
             self._candle_event(payload)
             return
         if name in ("balance-changed", "order-changed", "position-changed", "option-closed"):
-            self._balance_dirty = True
+            self._balance_wakeup.set()
         if name == "commission-changed":
             self._catalog_mono = 0
         if (
@@ -921,8 +970,6 @@ class IQOptionClient:
             if self.state is not SessionState.CONNECTED:
                 continue
             try:
-                if self._balance_dirty:
-                    await self._load_balances()
                 if self._symbols is not None and time.monotonic() - self._catalog_mono > 30:
                     await self._refresh_catalog()
                 now = self.transport.clock.now()
@@ -937,10 +984,36 @@ class IQOptionClient:
                 if error.code == "SESSION_EXPIRED":
                     self.state = SessionState.SESSION_EXPIRED
 
+    async def _balance_refresh_loop(self) -> None:
+        last_attempt = 0.0
+        while not self._closing:
+            try:
+                async with asyncio.timeout(BALANCE_POLL_SECONDS):
+                    await self._balance_wakeup.wait()
+            except TimeoutError:
+                pass
+            delay = BALANCE_EVENT_INTERVAL - (time.monotonic() - last_attempt)
+            if delay > 0:
+                await asyncio.sleep(delay)
+            # An event received while the request is in flight stays set for the next pass.
+            self._balance_wakeup.clear()
+            if self.state is not SessionState.CONNECTED or not self.transport.connected:
+                continue
+            last_attempt = time.monotonic()
+            try:
+                await self._load_balances()
+            except BrokerError as error:
+                log.info("Balance refresh unavailable: code=%s", error.code)
+
     async def logout(self) -> bool:
         self._closing = True
         self._stop_candle_listeners()
-        for task in (self._refresh_task, self._reconnect_task, self._payout_task):
+        for task in (
+            self._balance_refresh_task,
+            self._refresh_task,
+            self._reconnect_task,
+            self._payout_task,
+        ):
             if task is not None and task is not asyncio.current_task():
                 task.cancel()
                 try:
@@ -948,6 +1021,8 @@ class IQOptionClient:
                 except asyncio.CancelledError:
                     pass
         self._refresh_task = self._reconnect_task = self._payout_task = None
+        self._balance_refresh_task = None
+        self._balance_wakeup.clear()
         await self.transport.close()
         invalidated = await self.auth.logout()
         self.state = SessionState.DISCONNECTED

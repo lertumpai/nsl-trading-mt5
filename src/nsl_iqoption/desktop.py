@@ -143,6 +143,8 @@ class TradingWindow(QMainWindow):
         header.addLayout(titles)
         header.addStretch()
         self.connection_badge = label("●  Disconnected")
+        self.live_balance = label("")
+        self.live_balance.setAccessibleName("Live trading balance")
         self.auto_status = label("")
         self.stop_auto = button("Stop Auto")
         self.stop_auto.clicked.connect(lambda: self.worker.request("practice_stop"))
@@ -151,6 +153,7 @@ class TradingWindow(QMainWindow):
         self.connect_button.clicked.connect(lambda: self._navigate(2))
         header.addWidget(self.auto_status)
         header.addWidget(self.stop_auto)
+        header.addWidget(self.live_balance)
         header.addWidget(self.connection_badge)
         header.addSpacing(8)
         header.addWidget(self.connect_button)
@@ -303,7 +306,13 @@ class TradingWindow(QMainWindow):
         self.amount.textChanged.connect(self._controls)
         ticket.addWidget(self.amount)
         amount_actions = QHBoxLayout()
-        for title, action in (("−", "subtract"), ("+", "add"), ("½", "half"), ("2×", "double")):
+        for title, action in (
+            ("Min", "minimum"),
+            ("−", "subtract"),
+            ("+", "add"),
+            ("½", "half"),
+            ("2×", "double"),
+        ):
             control = button(title)
             control.clicked.connect(lambda checked=False, a=action: self._adjust_amount(a))
             amount_actions.addWidget(control)
@@ -530,8 +539,12 @@ class TradingWindow(QMainWindow):
         if symbol is None or balance is None or balance.currency_digits is None:
             return
         try:
-            current = Decimal(self.amount.text().strip() or str(symbol.min_stake or 1))
-            if not current.is_finite() or current <= 0:
+            current = (
+                Decimal(1)
+                if action == "minimum"
+                else Decimal(self.amount.text().strip() or str(symbol.min_stake or 1))
+            )
+            if action != "minimum" and (not current.is_finite() or current <= 0):
                 return
             values = {
                 "add": current + 1,
@@ -552,7 +565,7 @@ class TradingWindow(QMainWindow):
             maximum = maximum.quantize(unit, rounding=ROUND_FLOOR)
             if minimum > maximum:
                 return
-            value = max(minimum, min(maximum, values[action]))
+            value = minimum if action == "minimum" else max(minimum, min(maximum, values[action]))
             value = value.quantize(unit)
             self.amount.setText(f"{value:.{balance.currency_digits}f}")
         except (InvalidOperation, ValueError):
@@ -762,6 +775,11 @@ class TradingWindow(QMainWindow):
         digits = balance.currency_digits if balance and balance.currency_digits is not None else 2
         self.balance_stat.value.setText(f"{balance.amount:,.{digits}f}" if balance else "—")
         self.balance_stat.note.setText(balance.currency if balance else "Account currency")
+        self.live_balance.setText(
+            f"{balance.mode.title()} · {balance.amount:,.{digits}f} {balance.currency}"
+            if balance
+            else ""
+        )
         self.markets_stat.value.setText(str(len(snapshot.symbols)) if snapshot.catalog_at else "—")
         active = sum(
             o.state in (OrderState.ACCEPTED, OrderState.UNKNOWN, OrderState.SUBMITTING)
@@ -775,7 +793,10 @@ class TradingWindow(QMainWindow):
             f"background: {'#e2f1e9' if connected else '#e7edef'}; color: {'#247354' if connected else '#6b8087'}; border-radius: 13px; padding: 7px 11px;"
         )
         self.connect_button.setText("Manage account" if snapshot.user_id else "Connect account")
-        signature = (snapshot.balances, snapshot.selected_balance_id)
+        signature = (
+            tuple((item.id, item.mode, item.currency) for item in snapshot.balances),
+            snapshot.selected_balance_id,
+        )
         if signature != self._balance_signature:
             self._balance_signature = signature
             with QSignalBlocker(self.balance_combo):

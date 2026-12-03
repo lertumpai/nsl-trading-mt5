@@ -57,6 +57,9 @@ class PracticePage(QWidget):
         self.stake_budget = self._money(defaults.stake_budget)
         self.max_exposure = self._money(defaults.max_exposure)
         self.daily_loss = self._money(defaults.daily_loss)
+        self._edited_limits = set()
+        for field in (self.stake_budget, self.max_exposure, self.daily_loss):
+            field.valueChanged.connect(lambda _value, field=field: self._edited_limits.add(field))
         self.one_per_market = QCheckBox("One submission per pair")
         for title, widget in (
             ("Round duration (min)", self.minutes),
@@ -242,6 +245,7 @@ class PracticePage(QWidget):
         can_review = (
             ready and not self.snapshot.catalog_stale and not view.running and not self.pending
         )
+        self._suggest_round_limits()
         self.review_button.setEnabled(bool(can_review and self._selected()))
         self.resume_button.setEnabled(
             bool(can_review and view.status == "Paused" and view.remaining_seconds)
@@ -263,6 +267,23 @@ class PracticePage(QWidget):
             if self.snapshot.catalog_stale
             else "Select one or more eligible plans. Use Shift or Command/Ctrl to select multiple."
         )
+
+    def _suggest_round_limits(self) -> None:
+        if self.plans is None:
+            return
+        selected = set(self._selected())
+        stake = sum(
+            (p.settings.risk.stake for p in self.plans.plans if p.plan_id in selected), Decimal(0)
+        )
+        defaults = PracticeLimits()
+        for field, base in (
+            (self.stake_budget, defaults.stake_budget),
+            (self.max_exposure, defaults.max_exposure),
+            (self.daily_loss, defaults.daily_loss),
+        ):
+            if field not in self._edited_limits:
+                with QSignalBlocker(field):
+                    field.setValue(float(max(base, stake)))
 
     def _selected_round_plan(self) -> str | None:
         selected = self._selected()

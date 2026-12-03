@@ -95,6 +95,31 @@ class PracticeTests(unittest.IsolatedAsyncioTestCase):
             while not condition():
                 await asyncio.sleep(0.005)
 
+    async def test_binary_auto_uses_closed_signal_and_broker_minimum(self):
+        self.broker.catalog["binary"]["actives"]["76"]["minimal_bet"] = "30"
+        await self.client.list_symbols(refresh=True)
+        fixture_plan = next(p for p in self.targets if p.settings.active_id == "76")
+        settings = replace(
+            fixture_plan.settings,
+            product=Product.BINARY,
+            expiry_minutes=15,
+            risk=replace(fixture_plan.settings.risk, stake=Decimal(30), max_exposure=Decimal(60)),
+        )
+        plan = self.plans.save_plan("Binary Pullback", settings)
+        limits = replace(
+            PracticeLimits(), max_orders=1, stake_budget=Decimal(30), max_exposure=Decimal(30)
+        )
+        self.auto.start(self.auto.review((plan.plan_id,), limits).token)
+        await self.price_update()
+        (order,) = self.client.list_orders()
+        self.assertEqual(
+            (order.state, order.product, order.amount),
+            (OrderState.ACCEPTED, Product.BINARY, Decimal(30)),
+        )
+        (wire,) = self.broker.orders
+        self.assertEqual(wire["msg"]["body"]["option_type_id"], 1)
+        self.assertEqual(wire["msg"]["body"]["direction"], "call")
+
     async def test_two_pairs_submit_in_cutoff_order_and_settle_with_evidence(self):
         round_id = self.arm()
         await self.price_update()

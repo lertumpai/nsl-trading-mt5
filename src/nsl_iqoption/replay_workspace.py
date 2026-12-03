@@ -2,7 +2,7 @@
 
 import asyncio
 from collections.abc import Callable
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from pathlib import Path
 from uuid import NAMESPACE_URL, uuid5
 
@@ -18,6 +18,8 @@ class RecordingMarket:
     key: tuple[str, str, Product]
     timeframes: tuple[int, ...]
     expiries: tuple[int, ...]
+    start: int | None = None
+    end: int | None = None
 
 
 @dataclass(frozen=True)
@@ -31,6 +33,7 @@ class ReplayView:
     plans: tuple[TradePlan, ...]
     reports: tuple[ReplayReport, ...]
     saved_plan_id: str | None = None
+    favorites: frozenset[tuple[str, Product]] = frozenset()
 
 
 @dataclass(frozen=True)
@@ -45,6 +48,8 @@ class ReplaySelection:
     market: tuple[str, str, Product]
     strategy: Strategy
     broker_history: bool
+    from_at: int | None = None
+    to_at: int | None = None
 
 
 @dataclass(frozen=True)
@@ -60,24 +65,33 @@ class ReplayWorkspace:
 
     def view(self, saved_plan_id: str | None = None) -> ReplayView:
         data = self.dataset
-        markets = tuple(
-            RecordingMarket(
-                market.key,
-                tuple(sorted(size for active, size in data.series if active == market.active_id)),
-                market.expiries,
+        markets = []
+        for market in data.markets:
+            frames = tuple(
+                sorted(size for active, size in data.series if active == market.active_id)
             )
-            for market in data.markets
-        )
+            prices = data.series[market.active_id, frames[0]]
+            closed = tuple(candle for candle in prices.candles if candle.end <= prices.server_time)
+            markets.append(
+                RecordingMarket(
+                    market.key,
+                    frames,
+                    market.expiries,
+                    closed[0].start if closed else None,
+                    closed[-1].end if closed else None,
+                )
+            )
         return ReplayView(
             data.dataset_id,
             data.name,
             data.synthetic,
             data.start,
             data.end,
-            markets,
+            tuple(markets),
             self.store.plans(),
             self.store.recent_runs(),
             saved_plan_id,
+            self.store.favorites(),
         )
 
     async def load(self, path: str | None) -> ReplayView:
@@ -100,8 +114,24 @@ class ReplayWorkspace:
         ).hex
         plan = TradePlan(trial_key, f"{market.symbol} {selection.strategy}", 1, settings)
         candles = dataset.series[market.active_id, timeframe]
-        window = ReplayWindow(
-            dataset.start, dataset.start + (dataset.end - dataset.start) // 4, dataset.end
+        closed = tuple(candle for candle in candles.candles if candle.end <= candles.server_time)
+        if not closed:
+            raise ValueError("No closed candles were returned for this market.")
+        start = selection.from_at
+        end = selection.to_at
+        if start is None or end is None:
+            start = closed[0].end + (closed[-1].end - closed[0].end) // 4
+            end = closed[-1].end
+        if not start < end:
+            raise ValueError("Select an end time after the start time.")
+        if not selection.broker_history and (start < closed[0].start or end > closed[-1].end):
+            raise ValueError("The selected time range falls outside this local recording.")
+        chart = tuple(candle for candle in closed if start <= candle.end <= end)
+        if not chart:
+            raise ValueError("No closed candles were found inside the selected time range.")
+        window = ReplayWindow(min(start, closed[0].start), start, end)
+        dataset = replace(
+            dataset, start=min(dataset.start, window.calibration_start), end=max(dataset.end, end)
         )
         report = await run_replay(
             plan,
@@ -110,32 +140,23 @@ class ReplayWorkspace:
             ReplayCriteria(allow_candle_proxies=selection.broker_history),
             lambda step, count: progress(int(100 * step / count), plan.name),
         )
-        self.store.save_trial(report, candles)
+        self.store.save_trial(report, replace(candles, candles=chart))
         return self.view()
 
     def report_chart(self, run_id: str) -> ReplayChartResult:
         report = self.store.read_run(run_id)
         candles = self.store.trial_candles(run_id)
         if candles is None and report.dataset_id == self.dataset.dataset_id:
-            plan = next(
-                (
-                    p
-                    for p in self.store.plans()
-                    if p.plan_id == report.plan_id and p.version == report.plan_version
-                ),
-                None,
-            )
-            if plan is not None:
-                candles = self.dataset.series.get(
-                    (plan.settings.active_id, plan.settings.timeframe)
-                )
+            settings = self.store.version_settings(report.plan_id, report.plan_version)
+            if settings is not None:
+                candles = self.dataset.series.get((settings.active_id, settings.timeframe))
         return ReplayChartResult(report, candles)
 
     def add_demo_plans(self) -> ReplayView:
         data = self.dataset
         if not data.synthetic:
             raise ValueError("Select the demo recording to create sample plans.")
-        existing = {plan.plan_id for plan in self.store.plans()}
+        existing = self.store.plan_ids()
         markets = [
             m
             for m in data.markets

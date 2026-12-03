@@ -32,6 +32,9 @@ class PlanStore:
                 plan_id TEXT NOT NULL REFERENCES trade_plans(id), version INTEGER NOT NULL,
                 settings TEXT NOT NULL, PRIMARY KEY (plan_id, version)
             );
+            CREATE TABLE IF NOT EXISTS archived_trade_plans (
+                plan_id TEXT PRIMARY KEY REFERENCES trade_plans(id)
+            );
             CREATE TABLE IF NOT EXISTS replay_runs (
                 id TEXT PRIMARY KEY, plan_id TEXT NOT NULL, version INTEGER NOT NULL,
                 summary TEXT NOT NULL, events TEXT NOT NULL,
@@ -40,12 +43,16 @@ class PlanStore:
             CREATE TABLE IF NOT EXISTS replay_trials (
                 id TEXT PRIMARY KEY, summary TEXT NOT NULL, events TEXT NOT NULL, candles TEXT NOT NULL
             );
+            CREATE TABLE IF NOT EXISTS replay_favorites (
+                symbol TEXT NOT NULL, product TEXT NOT NULL, PRIMARY KEY (symbol, product)
+            );
         """)
 
     def plans(self) -> tuple[TradePlan, ...]:
         rows = self._db.execute("""
             SELECT p.id, p.name, p.version, v.settings FROM trade_plans p
             JOIN trade_plan_versions v ON p.id=v.plan_id AND p.version=v.version
+            WHERE p.id NOT IN (SELECT plan_id FROM archived_trade_plans)
             ORDER BY p.rowid
         """)
         return tuple(
@@ -84,6 +91,12 @@ class PlanStore:
                 self._add_version(plan_id, version, settings)
             else:
                 version, old_settings = row
+                if self._db.execute(
+                    "SELECT 1 FROM archived_trade_plans WHERE plan_id=?", (plan_id,)
+                ).fetchone():
+                    raise ValueError(
+                        "This plan was deleted. Create a new plan to use these settings."
+                    )
                 if version != expected_version:
                     raise ValueError(
                         "The plan has been updated. Select its current version and retry."
@@ -95,6 +108,42 @@ class PlanStore:
                     "UPDATE trade_plans SET name=?, version=? WHERE id=?", (name, version, plan_id)
                 )
         return TradePlan(plan_id, name, version, settings)
+
+    def archive_plan(self, plan_id: str, expected_version: int) -> None:
+        """Remove a plan from the workspace while retaining its historical versions."""
+        with self._db:
+            self._db.execute("BEGIN IMMEDIATE")
+            row = self._db.execute(
+                "SELECT version FROM trade_plans WHERE id=?", (plan_id,)
+            ).fetchone()
+            if row is None or row[0] != expected_version:
+                raise ValueError("The plan changed. Select its current version before deleting.")
+            self._db.execute("INSERT OR IGNORE INTO archived_trade_plans VALUES (?)", (plan_id,))
+
+    def plan_ids(self) -> set[str]:
+        return {row[0] for row in self._db.execute("SELECT id FROM trade_plans")}
+
+    def version_settings(self, plan_id: str, version: int) -> PlanSettings | None:
+        row = self._db.execute(
+            "SELECT settings FROM trade_plan_versions WHERE plan_id=? AND version=?",
+            (plan_id, version),
+        ).fetchone()
+        return _settings(row[0]) if row else None
+
+    def favorites(self) -> frozenset[tuple[str, Product]]:
+        return frozenset(
+            (symbol, Product(product))
+            for symbol, product in self._db.execute("SELECT symbol, product FROM replay_favorites")
+        )
+
+    def set_favorite(self, market: tuple[str, str, Product], enabled: bool) -> None:
+        _, symbol, product = market
+        key = symbol.casefold(), product
+        with self._db:
+            if enabled:
+                self._db.execute("INSERT OR IGNORE INTO replay_favorites VALUES (?, ?)", key)
+            else:
+                self._db.execute("DELETE FROM replay_favorites WHERE symbol=? AND product=?", key)
 
     def _add_version(self, plan_id: str, version: int, settings: PlanSettings) -> None:
         self._db.execute(

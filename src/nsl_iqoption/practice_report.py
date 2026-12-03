@@ -162,7 +162,7 @@ def render_practice_report(
         f"- Result **{result}**",
         f"- Round `{view.round_id}` · status **{view.status}**",
         f"- Review window {_utc(deadline - limits['minutes'] * 60)} to {_utc(deadline)} (UTC)",
-        f"- History checked {_utc(checked_at)} (UTC)",
+        f"- Report generated {_utc(checked_at)} (UTC)",
         f"- Journal submissions {view.sent}/{view.max_orders} · pending {view.pending} · unknown {view.unknown}",
         f"- Matched settled pairs {len(matched_pairs)} · recorded net P/L {view.net_pnl:+f} {view.currency}",
         (
@@ -222,7 +222,7 @@ def render_practice_report(
             )
         )
     if not orders:
-        lines.append("\nNo order recorded for this round.")
+        lines.append("\nNo order recorded for this round. There is no broker order to compare.")
     lines.extend(
         (
             "",

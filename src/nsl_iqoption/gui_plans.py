@@ -2,10 +2,13 @@
 
 from dataclasses import replace
 from decimal import Decimal
+from time import time
 
 from PySide6.QtCore import QDateTime, QSignalBlocker, Qt, QTimer, QTimeZone, Slot
 from PySide6.QtWidgets import (
+    QCheckBox,
     QComboBox,
+    QDateTimeEdit,
     QDialog,
     QDoubleSpinBox,
     QFileDialog,
@@ -14,6 +17,7 @@ from PySide6.QtWidgets import (
     QHBoxLayout,
     QHeaderView,
     QLineEdit,
+    QMessageBox,
     QPlainTextEdit,
     QProgressBar,
     QScrollArea,
@@ -97,6 +101,8 @@ class PlansPage(QWidget):
         layout.addWidget(self.message)
         self.snapshot = DesktopSnapshot()
         self._market_signature = ()
+        self._replay_range_key = None
+        self.delete_dialog: QMessageBox | None = None
         self.tabs = QTabWidget()
         self.tabs.addTab(self._plans_tab(), "Plans")
         self.tabs.addTab(self._replay_tab(), "Replay")
@@ -121,6 +127,9 @@ class PlansPage(QWidget):
         self.demo_plans.clicked.connect(lambda: self._request("plans_demo"))
         actions.addWidget(self.new_plan)
         actions.addWidget(self.demo_plans)
+        self.delete_plan = button("Delete plan…")
+        self.delete_plan.clicked.connect(self._delete)
+        actions.addWidget(self.delete_plan)
         run_plans = button("Run plans…", primary=True)
         run_plans.clicked.connect(self.open_run)
         actions.addWidget(run_plans)
@@ -142,7 +151,7 @@ class PlansPage(QWidget):
         self.plan_name = QLineEdit()
         self.plan_name.setMaxLength(80)
         self.market = QComboBox()
-        self.market.currentIndexChanged.connect(self._market_options)
+        self.market.currentIndexChanged.connect(self._market_changed)
         self.timeframe = QComboBox()
         self.expiry = QComboBox()
         self.strategy = QComboBox()
@@ -175,6 +184,9 @@ class PlansPage(QWidget):
             ("Cooldown (seconds)", self.cooldown),
         ):
             form.addRow(title, widget)
+        self.use_minimum_stake = button("Use broker minimum")
+        self.use_minimum_stake.clicked.connect(self._apply_broker_stake)
+        form.addRow(self.use_minimum_stake)
         right.addLayout(form)
         editor_panel = QVBoxLayout()
         editor_panel.addWidget(_scroll(self.editor), 1)
@@ -203,10 +215,20 @@ class PlansPage(QWidget):
         self.source.currentIndexChanged.connect(self._replay_markets)
         self.targets = QComboBox()
         self.targets.setMinimumContentsLength(17)
+        self.targets.currentIndexChanged.connect(self._replay_target_changed)
+        self.symbol_search = QLineEdit()
+        self.symbol_search.setPlaceholderText("Search symbol")
+        self.symbol_search.setClearButtonEnabled(True)
+        self.symbol_search.textChanged.connect(self._replay_markets)
+        self.favorites_only = QCheckBox("Favorites only")
+        self.favorites_only.toggled.connect(self._replay_markets)
+        self.favorite = button("Add favorite")
+        self.favorite.clicked.connect(self._toggle_favorite)
         self.replay_strategy = QComboBox()
         self.replay_strategy.addItems([item.value for item in Strategy])
         for title, widget in (
             ("Price source", self.source),
+            ("Search", self.symbol_search),
             ("Market", self.targets),
             ("Strategy", self.replay_strategy),
         ):
@@ -228,6 +250,19 @@ class PlansPage(QWidget):
         fields.addWidget(self.run)
         fields.addWidget(self.cancel)
         content.addLayout(fields)
+        filters = QHBoxLayout()
+        self._replay_zone = QTimeZone.systemTimeZone()
+        self.replay_from = self._date_input("Replay start date and time")
+        self.replay_to = self._date_input("Replay end date and time")
+        filters.addWidget(self.favorites_only)
+        filters.addWidget(self.favorite)
+        filters.addStretch()
+        filters.addWidget(label("From", "small"))
+        filters.addWidget(self.replay_from)
+        filters.addWidget(label("To", "small"))
+        filters.addWidget(self.replay_to)
+        filters.addWidget(label(bytes(self._replay_zone.id()).decode(), "small"))
+        content.addLayout(filters)
         self.progress = QProgressBar()
         self.progress.setMaximumHeight(10)
         content.addWidget(self.progress)
@@ -302,6 +337,13 @@ class PlansPage(QWidget):
             if after and not before:
                 self.source.setCurrentIndex(0)
             self._replay_markets()
+        now = snapshot.now()
+        if now is not None and self._replay_range_key == ("broker",):
+            latest = QDateTime.fromSecsSinceEpoch(int(now) // 60 * 60, self._replay_zone)
+            for editor in (self.replay_from, self.replay_to):
+                if latest > editor.maximumDateTime():
+                    editor.setMaximumDateTime(latest)
+        self._controls()
 
     def _broker_markets(self) -> tuple[RecordingMarket, ...]:
         if self.snapshot.state is not SessionState.CONNECTED:
@@ -337,12 +379,24 @@ class PlansPage(QWidget):
         broker = bool(self.source.currentData())
         previous = self.targets.currentData()
         markets = self._market_signature if broker else (self.view.markets if self.view else ())
+        saved = self.view.favorites if self.view else frozenset()
+        query = self.symbol_search.text().strip().casefold()
         with QSignalBlocker(self.targets):
             self.targets.clear()
             for market in markets:
-                self.targets.addItem(f"{market.key[1]} · {market.key[2].title()}", market.key)
+                _, symbol, product = market.key
+                favorite = (symbol.casefold(), product) in saved
+                if (
+                    product is not Product.BINARY
+                    or query not in symbol.casefold()
+                    or (self.favorites_only.isChecked() and not favorite)
+                ):
+                    continue
+                self.targets.addItem(f"{'★ ' if favorite else ''}{symbol}", market.key)
                 if market.key == previous:
                     self.targets.setCurrentIndex(self.targets.count() - 1)
+            if self.targets.count() and self.targets.currentIndex() < 0:
+                self.targets.setCurrentIndex(0)
         if broker:
             self.dataset.setText(
                 "IQ Option candles. Simulated fills use candle prices and current product settings."
@@ -352,7 +406,48 @@ class PlansPage(QWidget):
         elif self.view:
             source = "Synthetic demo" if self.view.synthetic else "Local recording"
             self.dataset.setText(f"{source} · {self.view.dataset_name}")
+        self._replay_target_changed()
+
+    def _date_input(self, name: str) -> QDateTimeEdit:
+        editor = QDateTimeEdit()
+        editor.setTimeZone(self._replay_zone)
+        editor.setDisplayFormat("yyyy-MM-dd HH:mm")
+        editor.setCalendarPopup(True)
+        editor.setAccessibleName(name)
+        return editor
+
+    def _replay_target_changed(self) -> None:
+        key = self.targets.currentData()
+        broker = bool(self.source.currentData())
+        selected = next((m for m in self.view.markets if m.key == key), None) if self.view else None
+        range_key = (
+            ("broker",) if broker else (self.view.dataset_id, selected.key) if selected else None
+        )
+        if range_key is not None and range_key != self._replay_range_key:
+            self._replay_range_key = range_key
+            if broker:
+                bound = int(self.snapshot.now() or time()) // 60 * 60
+                earliest, start, end = 60, bound - 8 * 60 * 60, bound
+            elif selected.start is not None and selected.end is not None:
+                earliest, bound = selected.start, selected.end
+                start, end = earliest, bound
+            else:
+                earliest = start = end = bound = int(time())
+            for editor, at in ((self.replay_from, start), (self.replay_to, end)):
+                editor.setDateTimeRange(
+                    QDateTime.fromSecsSinceEpoch(earliest, self._replay_zone),
+                    QDateTime.fromSecsSinceEpoch(bound, self._replay_zone),
+                )
+                editor.setDateTime(QDateTime.fromSecsSinceEpoch(at, self._replay_zone))
+        if not self.targets.count():
+            self.targets.setPlaceholderText("No matching Binary symbols")
         self._controls()
+
+    def _toggle_favorite(self) -> None:
+        market = self.targets.currentData()
+        if market is not None and self.view is not None:
+            saved = (market[1].casefold(), market[2]) in self.view.favorites
+            self._request("plans_favorite", market=market, enabled=not saved)
 
     def _request(self, operation: str, **values: object) -> bool:
         if self.pending is not None:
@@ -368,11 +463,33 @@ class PlansPage(QWidget):
         idle = self.view is not None and self.pending is None and not self.running
         self.new_plan.setEnabled(idle)
         self.demo_plans.setEnabled(idle and self.view.synthetic)
+        editing = self.editing
+        active = self.snapshot.practice
+        running_plan = bool(
+            editing
+            and active.running
+            and any(target[0] == editing.plan_id for target in active.targets)
+        )
+        self.delete_plan.setEnabled(bool(idle and editing and self.delete_dialog is None))
+        self.delete_plan.setToolTip(
+            "Deleting stops this plan from submitting new orders." if running_plan else ""
+        )
         self.editor.setEnabled(idle)
         self.save_plan.setEnabled(idle)
+        live = self._broker_symbol()
+        self.use_minimum_stake.setEnabled(bool(idle and live and live.min_stake is not None))
         self.plan_table.setEnabled(idle)
         self.run_inputs.setEnabled(idle)
         self.run.setEnabled(idle and self.targets.count() > 0)
+        market = self.targets.currentData()
+        saved = bool(
+            market and self.view and (market[1].casefold(), market[2]) in self.view.favorites
+        )
+        self.favorite.setText("Remove favorite" if saved else "Add favorite")
+        self.favorite.setEnabled(bool(idle and market))
+        self.favorites_only.setEnabled(idle)
+        self.replay_from.setEnabled(idle and market is not None)
+        self.replay_to.setEnabled(idle and market is not None)
         self.cancel.setEnabled(self.running and self.pending is None)
         self.run_history.setEnabled(idle and self.run_history.count() > 0)
         self.play.setEnabled(idle and self._replay_candles is not None)
@@ -403,6 +520,32 @@ class PlansPage(QWidget):
         expiries = item.expiries or ((1,) if item.key[2] is Product.TURBO else (15,))
         for minutes in expiries:
             self.expiry.addItem(f"{minutes}m", minutes)
+
+    def _broker_symbol(self):
+        market = self.market.currentData()
+        return next(
+            (
+                symbol
+                for symbol in self.snapshot.symbols
+                if market is not None
+                and (symbol.active_id, symbol.symbol, symbol.product) == market.key
+            ),
+            None,
+        )
+
+    def _market_changed(self) -> None:
+        self._market_options()
+        if self.editing is None:
+            self._apply_broker_stake()
+        self._controls()
+
+    def _apply_broker_stake(self) -> None:
+        market = self._broker_symbol()
+        if market is not None and market.min_stake is not None:
+            minimum = float(market.min_stake)
+            self.stake.setValue(minimum)
+            self.exposure.setValue(max(self.exposure.value(), minimum * self.max_open.value()))
+            self.daily_loss.setValue(max(self.daily_loss.value(), minimum * self.max_open.value()))
 
     def _choose_plan(self) -> None:
         selection = self.plan_table.selectionModel().selectedRows()
@@ -459,7 +602,10 @@ class PlansPage(QWidget):
             (self.cooldown, risk.cooldown_seconds),
         ):
             field.setValue(value)
+        if plan is None:
+            self._apply_broker_stake()
         self.plan_status.setText(f"Version {plan.version}" if plan else "New plan")
+        self._controls()
 
     def _save(self) -> None:
         market = self.market.currentData()
@@ -497,12 +643,46 @@ class PlansPage(QWidget):
             expected_version=self.editing.version if self.editing else None,
         )
 
+    def _delete(self) -> None:
+        plan = self.editing
+        if plan is None or self.delete_dialog is not None:
+            return
+        dialog = QMessageBox(
+            QMessageBox.Icon.Warning,
+            "Delete plan",
+            f"Delete {plan.name}? The plan will stop submitting orders and its history will be kept.",
+            QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.Cancel,
+            self,
+        )
+        dialog.setAttribute(Qt.WidgetAttribute.WA_DeleteOnClose)
+        dialog.setDefaultButton(QMessageBox.StandardButton.Cancel)
+        dialog.button(QMessageBox.StandardButton.Yes).setText("Delete plan")
+        dialog.finished.connect(lambda result: self._finish_delete(result, plan))
+        self.delete_dialog = dialog
+        self._controls()
+        dialog.open()
+
+    def _finish_delete(self, result: int, plan: TradePlan) -> None:
+        self.delete_dialog = None
+        if result == QMessageBox.StandardButton.Yes:
+            self._request("plans_archive", plan_id=plan.plan_id, expected_version=plan.version)
+        self._controls()
+
     def _start(self) -> None:
         market = self.targets.currentData()
         if market is None:
             return
+        start = self.replay_from.dateTime().toSecsSinceEpoch()
+        end = self.replay_to.dateTime().toSecsSinceEpoch()
+        if end <= start:
+            self.message.setText("The Replay end time must be after the start time.")
+            return
         request = ReplaySelection(
-            market, Strategy(self.replay_strategy.currentText()), bool(self.source.currentData())
+            market,
+            Strategy(self.replay_strategy.currentText()),
+            bool(self.source.currentData()),
+            start,
+            end,
         )
         self.running = self._request("plans_replay_start", request=request)
         if self.running:
@@ -529,6 +709,7 @@ class PlansPage(QWidget):
         self._replay_markets()
         key = view.saved_plan_id or (self.editing.plan_id if self.editing else None)
         with QSignalBlocker(self.plan_table):
+            self.plan_table.clearSelection()
             self.plan_table.setRowCount(len(view.plans))
             for row, plan in enumerate(view.plans):
                 settings = plan.settings
@@ -544,7 +725,11 @@ class PlansPage(QWidget):
                     self.plan_table.item(row, col).setToolTip(value)
                 if plan.plan_id == key:
                     self.plan_table.selectRow(row)
-        if new_data or view.saved_plan_id:
+        if (
+            new_data
+            or view.saved_plan_id
+            or (key and not any(p.plan_id == key for p in view.plans))
+        ):
             self._edit(next((plan for plan in view.plans if plan.plan_id == key), None))
         current = self.run_history.currentData()
         with QSignalBlocker(self.run_history):
@@ -696,6 +881,8 @@ class PlansPage(QWidget):
             self.message.setText(error[1])
         elif operation == "plans_save":
             self.message.setText("Plan saved.")
+        elif operation == "plans_archive":
+            self.message.setText("Plan deleted. Its history remains available.")
         elif operation == "plans_replay_done":
             self.message.setText(
                 "Replay finished. Select any saved report to inspect its decisions."

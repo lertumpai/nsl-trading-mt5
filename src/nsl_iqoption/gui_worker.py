@@ -70,6 +70,7 @@ class BrokerWorker(QThread):
         self._market_data: MarketData | None = None
         self._changed_prices: set[PriceKey] = set()
         self._price_flush: asyncio.TimerHandle | None = None
+        self._balance_publish: asyncio.Handle | None = None
         self._replay_workspace: ReplayWorkspace | None = None
         self._replay_task: asyncio.Task | None = None
         self._observer: Observer | None = None
@@ -159,6 +160,15 @@ class BrokerWorker(QThread):
         self._changed_prices.add(key)
         if self._price_flush is None:
             self._price_flush = self._loop.call_later(0.05, self._flush_prices)
+
+    def _balances_updated(self) -> None:
+        if not self._stopping and self._balance_publish is None:
+            self._balance_publish = self._loop.call_soon(self._flush_balance)
+
+    def _flush_balance(self) -> None:
+        self._balance_publish = None
+        if not self._stopping:
+            self._publish()
 
     def _flush_prices(self) -> None:
         changed = self._changed_prices.copy()
@@ -328,6 +338,8 @@ class BrokerWorker(QThread):
                 stream=getattr(self._client, "listen_candles", None),
                 request_timeout=self._timeout,
             )
+            if isinstance(self._client, IQOptionClient):
+                self._client.on_balances_changed = self._balances_updated
             self._publish()
             self.ready.emit()
             poll = asyncio.create_task(self._poll())
@@ -366,6 +378,8 @@ class BrokerWorker(QThread):
                     payload.clear()
                     self._active = None
         finally:
+            if self._balance_publish is not None:
+                self._balance_publish.cancel()
             if self._price_flush is not None:
                 self._price_flush.cancel()
             if poll is not None:
@@ -456,6 +470,20 @@ class BrokerWorker(QThread):
                 return view
             if operation == "plans_demo":
                 return workspace.add_demo_plans()
+            if operation == "plans_archive":
+                plan_id = payload["plan_id"]
+                review = self._practice.running
+                workspace.store.archive_plan(plan_id, payload["expected_version"])
+                if review and any(target.plan.plan_id == plan_id for target in review.targets):
+                    self._practice.set_plan_paused(plan_id, True)
+                    if not self._practice.targets:
+                        self._practice.stop("The last active plan was deleted.", "Stopped")
+                if self._observer.pause(plan_id, "Plan deleted"):
+                    self._publish_observe()
+                return workspace.view()
+            if operation == "plans_favorite":
+                workspace.store.set_favorite(payload["market"], payload["enabled"])
+                return workspace.view()
             if operation == "plans_report":
                 return workspace.report_chart(payload["run_id"])
             if operation == "plans_replay_start":
@@ -558,7 +586,12 @@ class BrokerWorker(QThread):
                         raise BrokerError(
                             "REPLAY_MARKET", "Connect and select an IQ Option market."
                         )
-                    candles = await self._client.get_candles(market.active_id, 60, count=500)
+                    if request.from_at is not None and request.to_at is not None:
+                        candles = await self._client.get_candles_between(
+                            market.active_id, 60, request.from_at, request.to_at, warmup_bars=32
+                        )
+                    else:
+                        candles = await self._client.get_candles(market.active_id, 60, count=500)
                     dataset = ReplayDataset.from_broker(candles, market)
                 view = await workspace.run_selection(request, dataset, self.replay_progress.emit)
             else:

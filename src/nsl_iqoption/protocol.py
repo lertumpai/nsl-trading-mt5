@@ -256,6 +256,9 @@ def expiration_for(symbol: Symbol, minutes: int, now: float) -> int:
                 "INVALID_EXPIRATION", "This adapter supports binary durations in 15-minute steps."
             )
         expiration = (int(now) // 900) * 900 + minutes * 60
+        if expiration - now <= symbol.purchase_cutoff:
+            missed_slots = int((now + symbol.purchase_cutoff - expiration) // 900) + 1
+            expiration += missed_slots * 900
     validate_expiration(symbol, expiration, now)
     return expiration
 

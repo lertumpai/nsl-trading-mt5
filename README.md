@@ -28,11 +28,13 @@ The review displays the frozen account, amount, direction, and exact expiration.
 
 The **Orders** screen shows recorded status, broker ID, and results. Select an accepted or unknown order and choose **Refresh selected status** to reconcile it against broker history. Prepared intents can be reviewed from this screen. If unresolved orders exist on the selected balance, review them before checking **Reviewed unresolved orders** on the ticket to allow another intent.
 
+The app header shows the selected account's latest broker balance. Balance and order events trigger an immediate balance read, and the app also polls every three seconds to recover missed events.
+
 Broker requests and the SQLite journal run in a background worker. The UI stays responsive during login, refresh, and submission. Closing the window cancels the current operation, closes the broker session, and preserves any uncertain order state. Run one interface per journal at a time.
 
 ### Replay a market on the candlestick chart
 
-Open **Plans → Replay**, select a market and either **Pullback** or **Trend Following**, and click **Run replay**. **IQ Option history** is selected when you connect. It loads up to 500 one-minute candles and plots the closed OHLC bars returned by the broker. Use **Play candles**, the timeline, or a decision row to move through the chart. Replay saves the result and its candles together.
+Open **Plans → Replay**, search for a Binary symbol, choose **Pullback** or **Trend Following**, and set **From** and **To** in the displayed time zone. **Add favorite** saves a symbol locally. **Favorites only** filters the Binary symbol list to those saved symbols. With **IQ Option history**, Replay loads closed one-minute OHLC bars across the chosen dates and plots them on the chart. Use **Play candles**, the timeline, or a decision row to move through the chart. Replay saves the result and its candles together.
 
 Broker Replay estimates fills using candle open/close prices and the currently advertised product settings. IQ Option's candle response does not contain historical payout or tick-level fill evidence. The bundled **Local recording** is synthetic and works without an account. **Open JSON** accepts another recording in the [bundled format](src/nsl_iqoption/data/replay-demo.json).
 
@@ -43,9 +45,11 @@ Broker Replay estimates fills using candle open/close prices and the currently a
 3. Confirm the reviewed balance, products and limits. The worker subscribes to the selected plans and evaluates closed candles. Practice Auto uses fresh broker time, product eligibility, payout, original cutoff and shared exposure checks on every order.
 4. Pause individual plans, pause the round, or click **Stop Auto**. **Orders → Refresh selected status** reconciles an unresolved order. After settlement, **Run plans… → Export report…** compares the journal against broker history and saves a Markdown report.
 
+**Delete plan…** removes a selected plan from the workspace and keeps its versions for order and report history. Deleting an enrolled plan stops that plan's new submissions. Other enrolled plans can continue in the same round.
+
 Replay and running plans are independent. The Watchlist is for browsing markets. Reopening the app leaves auto submissions paused. The desktop also starts with `.venv/bin/python -m nsl_iqoption.gui`.
 
-The two-pair authenticated pilot is still pending. The first read-only preflight connected to Practice but the saved demo plans did not provide two eligible pairs. The report records a mismatch or insufficient evidence when history verification is incomplete. [Protocol evidence](docs/protocol.md#multi-pair-practice-auto) · [IQ Option terms](https://iqoption.com/en/terms-and-conditions)
+The two-pair authenticated pilot was confirmed for EURUSD Turbo and USDJPY Turbo, then stopped before placing orders. The report records a mismatch or insufficient evidence when history verification is incomplete. [Protocol evidence](docs/protocol.md#multi-pair-practice-auto) · [IQ Option terms](https://iqoption.com/en/terms-and-conditions)
 
 ## Terminal interface
 
