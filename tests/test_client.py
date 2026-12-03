@@ -12,6 +12,7 @@ from nsl_iqoption.auth import AuthClient
 from nsl_iqoption.client import IQOptionClient
 from nsl_iqoption.errors import BrokerError
 from nsl_iqoption.models import AuthChallenge, OrderInput, OrderState, Product, SessionState
+from nsl_iqoption.practice_report import compare_history
 from nsl_iqoption.transport import WebSocketTransport
 
 
@@ -91,6 +92,35 @@ class ClientTests(unittest.IsolatedAsyncioTestCase):
             self.broker.balances[0]["amount"] = "91"
             await asyncio.wait_for(changed.wait(), 1)
             self.assertEqual(self.client.balances[0].amount, Decimal(91))
+
+    async def test_open_quote_restored_from_portfolio_and_nested_binary_history_matches(self):
+        await self.login()
+        intent = await self.client.prepare_order(
+            OrderInput("76", Product.BINARY, "call", Decimal(1), 15)
+        )
+        accepted = await self.client.submit_order(intent.local_id)
+        self.assertIsNone(accepted.entry_price)
+        (wire,) = self.broker.orders
+        live = self.broker.position(wire, closed=False)
+        live["open_quote"] = "1.1005"
+        live["raw_event"] = {"binary_options_option_changed1": {"profit_percent": 187}}
+        self.broker.open_positions = [live]
+        await self.client._refresh_open_quotes([accepted], self.client.transport.clock.now())
+        open_order = self.client.journal.get(intent.local_id)
+        self.assertEqual(
+            (open_order.entry_price, open_order.payout_percent), (Decimal("1.1005"), Decimal(87))
+        )
+        self.assertIsNone(open_order.net_profit)
+        history = {**live, "status": "closed", "pnl": "0.87"}
+        history.pop("direction")
+        history.pop("expiration_time")
+        history["raw_event"]["binary_options_option_changed1"].update(
+            direction="call", expiration_time=intent.expiration
+        )
+        self.broker.history.append(history)
+        settled = await self.client.get_order(intent.local_id)
+        self.assertTrue(compare_history(settled, (history,)).matches)
+        self.assertEqual(settled.net_profit, Decimal("0.87"))
 
     async def test_login_requires_profile_and_balances(self):
         session = await self.login()

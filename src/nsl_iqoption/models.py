@@ -174,6 +174,8 @@ class Order:
     auto: AutoOrigin | None = None
     acknowledged_at: float | None = None
     settled_at: float | None = None
+    entry_price: Decimal | None = None
+    payout_percent: Decimal | None = None
 
 
 @dataclass

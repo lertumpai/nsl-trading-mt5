@@ -60,8 +60,8 @@ class OrderJournal:
         for key in ("created_at", "sent_at", "acknowledged_at", "settled_at"):
             if data.get(key) is not None:
                 data[key] = float(data[key])
-        for key in ("amount", "gross_return", "net_profit"):
-            if data[key] is not None:
+        for key in ("amount", "gross_return", "net_profit", "entry_price", "payout_percent"):
+            if data.get(key) is not None:
                 data[key] = Decimal(str(data[key]))
         return Order(**data)
 

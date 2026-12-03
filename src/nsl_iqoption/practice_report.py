@@ -9,6 +9,7 @@ from typing import TYPE_CHECKING
 
 from .models import Order, OrderState, Product
 from .plans import Strategy
+from .protocol import binary_position_details
 
 if TYPE_CHECKING:
     from .practice import PracticeView
@@ -35,10 +36,14 @@ class HistoryCheck:
 
 
 def _field(row: dict, *names: str):
-    raw = row.get("raw_event")
-    sources = (row, raw) if isinstance(raw, dict) else (row,)
     return next(
-        (source[name] for source in sources for name in names if source.get(name) is not None), None
+        (
+            source[name]
+            for source in (row, binary_position_details(row))
+            for name in names
+            if source.get(name) is not None
+        ),
+        None,
     )
 
 

@@ -290,3 +290,11 @@ def order_body(order: object) -> dict:
             "price": order.amount,
         },
     )
+
+
+def binary_position_details(position: dict) -> dict:
+    raw = position.get("raw_event")
+    if not isinstance(raw, dict):
+        return {}
+    detail = raw.get("binary_options_option_changed1")
+    return detail if isinstance(detail, dict) else raw

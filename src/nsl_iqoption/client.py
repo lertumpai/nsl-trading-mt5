@@ -30,6 +30,7 @@ from .models import (
     SymbolCatalog,
 )
 from .protocol import (
+    binary_position_details,
     decimal,
     expiration_for,
     identifier,
@@ -571,6 +572,7 @@ class IQOptionClient:
                 order_input.duration_minutes,
                 expiration,
                 time.time(),
+                payout_percent=symbol.payout_percent,
             )
             return self.journal.save(order)
 
@@ -655,6 +657,7 @@ class IQOptionClient:
                 expiration,
                 time.time(),
                 auto=origin,
+                payout_percent=symbol.payout_percent,
             )
 
             def validate(orders: tuple[Order, ...]) -> None:
@@ -838,16 +841,32 @@ class IQOptionClient:
         if current.state is OrderState.SETTLED and (current.net_profit is not None or not closed):
             return current
         broker_id = identifier(position.get("external_id", current.broker_id))
+        entry_price = current.entry_price
+        payout = current.payout_percent
+        details = binary_position_details(position)
+        try:
+            quote = decimal(position.get("open_quote"), optional=True)
+            if quote is not None and quote > 0:
+                entry_price = quote
+        except BrokerError:
+            pass
+        try:
+            gross_payout = decimal(details.get("profit_percent"), optional=True)
+            if gross_payout is not None and 100 <= gross_payout <= 200:
+                payout = gross_payout - 100
+        except BrokerError:
+            pass
         if not closed:
-            return self.journal.save(
-                replace(
-                    current,
-                    state=OrderState.ACCEPTED,
-                    broker_id=broker_id,
-                    error_code=None,
-                    acknowledged_at=current.acknowledged_at or self._evidence_time(),
-                )
+            updated = replace(
+                current,
+                state=OrderState.ACCEPTED,
+                broker_id=broker_id,
+                error_code=None,
+                acknowledged_at=current.acknowledged_at or self._evidence_time(),
+                entry_price=entry_price,
+                payout_percent=payout,
             )
+            return self.journal.save(updated) if updated != current else current
         gross = decimal(position.get("close_profit"), optional=True)
         net = decimal(position.get("pnl"), optional=True)
         # Preserve unknown payout semantics; never substitute a guessed result.
@@ -861,6 +880,8 @@ class IQOptionClient:
                 net_profit=net,
                 settled_at=current.settled_at or self._evidence_time(),
                 error_code=None,
+                entry_price=entry_price,
+                payout_percent=payout,
             )
         )
 
@@ -973,16 +994,57 @@ class IQOptionClient:
                 if self._symbols is not None and time.monotonic() - self._catalog_mono > 30:
                     await self._refresh_catalog()
                 now = self.transport.clock.now()
-                for order in self.list_orders():
+                orders = self.list_orders()
+                for order in orders:
                     if (
                         order.state in (OrderState.UNKNOWN, OrderState.ACCEPTED)
                         and now > order.expiration + 2
                     ):
                         await self.get_order(order.local_id)
+                await self._refresh_open_quotes(orders, now)
             except BrokerError as error:
                 log.info("Background refresh unavailable: code=%s", error.code)
                 if error.code == "SESSION_EXPIRED":
                     self.state = SessionState.SESSION_EXPIRED
+
+    async def _refresh_open_quotes(self, orders: list[Order], now: float) -> None:
+        missing = [
+            order
+            for order in orders
+            if order.state is OrderState.ACCEPTED
+            and order.broker_id
+            and order.entry_price is None
+            and now < order.expiration
+        ]
+        groups = {(order.balance_id, order.product) for order in missing}
+        for balance_id, product in groups:
+            try:
+                async with asyncio.timeout(2):
+                    reply = await self.transport.request(
+                        message(
+                            "portfolio.get-positions",
+                            "4.0",
+                            {
+                                "user_balance_id": int(balance_id),
+                                "instrument_types": [product.instrument_type],
+                                "offset": 0,
+                                "limit": 100,
+                            },
+                        ),
+                        expected={"positions", "result"},
+                    )
+            except (BrokerError, TimeoutError):
+                continue
+            if not isinstance(reply, dict) or not isinstance(reply.get("positions"), list):
+                continue
+            for order in missing:
+                if (order.balance_id, order.product) != (balance_id, product):
+                    continue
+                position = next(
+                    (row for row in reply["positions"] if self._position_matches(order, row)), None
+                )
+                if position is not None:
+                    self._apply_position(order, position)
 
     async def _balance_refresh_loop(self) -> None:
         last_attempt = 0.0

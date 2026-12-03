@@ -28,7 +28,7 @@ The review displays the frozen account, amount, direction, and exact expiration.
 
 The **Orders** screen shows recorded status, broker ID, and results. Select an accepted or unknown order and choose **Refresh selected status** to reconcile it against broker history. Prepared intents can be reviewed from this screen. If unresolved orders exist on the selected balance, review them before checking **Reviewed unresolved orders** on the ticket to allow another intent.
 
-The app header shows the selected account's latest broker balance. Balance and order events trigger an immediate balance read, and the app also polls every three seconds to recover missed events.
+The app header shows the selected account's latest broker balance. **Orders** and the position summary below the chart show an estimated plus, minus, or flat result for open positions once the broker entry and a fresh price are available. The Orders table switches to the broker-reported net P/L on settlement. Balance and order events trigger an immediate balance read, and the app also polls every three seconds to recover missed events.
 
 Broker requests and the SQLite journal run in a background worker. The UI stays responsive during login, refresh, and submission. Closing the window cancels the current operation, closes the broker session, and preserves any uncertain order state. Run one interface per journal at a time.
 

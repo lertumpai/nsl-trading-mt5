@@ -85,6 +85,7 @@ class TradingWindow(QMainWindow):
         self.worker.completed.connect(self._completed)
         self.worker.chart_updated.connect(self._chart_updated)
         self.worker.watchlist_updated.connect(self._watchlist_updated)
+        self.worker.position_results_updated.connect(self._live_results_updated)
         self.worker.finished.connect(self._worker_finished)
         self._controls()
         quit_action = QAction("Quit", self)
@@ -239,6 +240,7 @@ class TradingWindow(QMainWindow):
         self.market_table.horizontalHeader().setStretchLastSection(False)
         self.market_table.horizontalHeader().setSectionResizeMode(0, QHeaderView.ResizeMode.Stretch)
         self.market_table.itemSelectionChanged.connect(self._select_market)
+        self.market_table.cellClicked.connect(lambda *_: self._select_market())
         self.market_stack.addWidget(self.market_table)
         empty = QWidget()
         empty_layout = QVBoxLayout(empty)
@@ -591,7 +593,10 @@ class TradingWindow(QMainWindow):
         )
         content.addWidget(self.orders_hint)
         self.order_table = table(
-            ["MARKET", "SIDE", "ACCOUNT", "STAKE", "EXPIRATION", "STATUS", "NET P/L", "SOURCE"]
+            ["MARKET", "SIDE", "ACCOUNT", "STAKE", "EXPIRATION", "STATUS", "P/L", "SOURCE"]
+        )
+        self.order_table.horizontalHeaderItem(6).setToolTip(
+            "Estimate while open. Broker result after settlement."
         )
         self.order_table.itemSelectionChanged.connect(self._order_selected)
         content.addWidget(self.order_table, 1)
@@ -838,6 +843,18 @@ class TradingWindow(QMainWindow):
         self.snapshot = replace(self.snapshot, watchlist=rows)
         self.watchlist.render(self.snapshot)
 
+    @Slot(str, object)
+    def _live_results_updated(self, user_id: str, results: object) -> None:
+        if (
+            self._closing
+            or self.snapshot.user_id != user_id
+            or self.snapshot.state is not SessionState.CONNECTED
+        ):
+            return
+        self.snapshot = replace(self.snapshot, live_results=results)
+        self._render_orders()
+        self._render_chart_positions()
+
     def _filtered_symbols(self) -> list[Symbol]:
         search = self.search.text().strip().casefold()
         product = self.product_filter.currentText().casefold()
@@ -858,8 +875,9 @@ class TradingWindow(QMainWindow):
         if signature != self._market_signature:
             self._market_signature = signature
             with QSignalBlocker(self.market_table):
-                self.market_table.clearSelection()
+                self.market_table.selectionModel().clear()
                 self.market_table.setRowCount(len(symbols))
+                selected_row = 0 if len(symbols) == 1 else None
                 for row, symbol in enumerate(symbols):
                     status = symbol.market_status(now)
                     values = (
@@ -880,7 +898,11 @@ class TradingWindow(QMainWindow):
                             item.setForeground(QColor("#22835b" if status == "open" else "#8b989b"))
                         self.market_table.setItem(row, column, item)
                     if (symbol.active_id, symbol.product.value) == self._market_key:
-                        self.market_table.selectRow(row)
+                        selected_row = row
+                if selected_row is not None:
+                    self.market_table.selectRow(selected_row)
+            # The table's row index can stay the same when a filter replaces its instrument.
+            self._select_market()
         self.market_stack.setCurrentIndex(0 if symbols else 1)
         if not symbols:
             loaded = self.snapshot.catalog_at is not None
@@ -903,25 +925,38 @@ class TradingWindow(QMainWindow):
             self._watch_controls()
 
     def _selected_symbol(self) -> Symbol | None:
+        selected = self._market_selection_key()
+        if selected is None or selected != self._market_key:
+            return None
         return next(
-            (
-                s
-                for s in self.snapshot.symbols
-                if (s.active_id, s.product.value) == self._market_key
-            ),
+            (s for s in self.snapshot.symbols if (s.active_id, s.product.value) == selected),
             None,
         )
 
+    def _market_selection_key(self) -> tuple[str, str] | None:
+        selection = self.market_table.selectionModel().selectedRows(0)
+        item = self.market_table.item(selection[0].row(), 0) if selection else None
+        return tuple(item.data(Qt.ItemDataRole.UserRole)) if item is not None else None
+
     def _select_market(self) -> None:
-        row = self.market_table.currentRow()
-        if row >= 0 and self.market_table.item(row, 0):
-            self._market_key = tuple(self.market_table.item(row, 0).data(Qt.ItemDataRole.UserRole))
+        selected = self._market_selection_key()
+        if selected == self._market_key:
+            return
+        self._market_key = selected
         self._sync_ticket()
         self._controls()
         self._sync_chart()
 
     def _ticket_symbol(self) -> Symbol | None:
-        return self._expiry_choices.get(self.duration.currentData())
+        market = self._selected_symbol()
+        symbol = self._expiry_choices.get(self.duration.currentData())
+        if (
+            market is None
+            or symbol is None
+            or (symbol.active_id, symbol.symbol) != (market.active_id, market.symbol)
+        ):
+            return None
+        return symbol
 
     def _sync_ticket(self) -> None:
         symbol = self._selected_symbol()
@@ -1014,6 +1049,11 @@ class TradingWindow(QMainWindow):
                         )
                 except InvalidOperation:
                     pass
+        self._render_chart_positions()
+
+    def _render_chart_positions(self) -> None:
+        now = self.snapshot.now()
+        live = {result.local_id: result for result in self.snapshot.live_results}
         selected = (
             self.watchlist.selected()
             if self.pages.currentIndex() == DASHBOARD_PAGE
@@ -1039,7 +1079,11 @@ class TradingWindow(QMainWindow):
             )
             lines.append(
                 f"{order.direction.upper()} · {order.amount} {order.currency} · {timing}"
-                + (f" · {order.state}" if order.state is not OrderState.ACCEPTED else "")
+                + (
+                    f" · {self._order_pnl(order, live.get(order.local_id))}"
+                    if order.state is OrderState.ACCEPTED
+                    else f" · {order.state}"
+                )
             )
         self.positions_hint.setText(
             "\n".join(lines) if lines else "No open positions for this symbol."
@@ -1139,13 +1183,22 @@ class TradingWindow(QMainWindow):
         )
 
     def _render_orders(self) -> None:
-        if self._orders_signature == self.snapshot.orders:
+        now = self.snapshot.now()
+        expired = tuple(
+            order.local_id
+            for order in self.snapshot.orders
+            if now is not None and order.state is OrderState.ACCEPTED and now >= order.expiration
+        )
+        signature = self.snapshot.orders, self.snapshot.live_results, expired
+        if self._orders_signature == signature:
             return
-        self._orders_signature = self.snapshot.orders
+        self._orders_signature = signature
         selected = self._selected_order()
+        live = {result.local_id: result for result in self.snapshot.live_results}
         with QSignalBlocker(self.order_table):
             self.order_table.setRowCount(len(self.snapshot.orders))
             for row, order in enumerate(self.snapshot.orders):
+                result = live.get(order.local_id)
                 values = (
                     f"{order.symbol} · {order.product.title()}",
                     order.direction.upper(),
@@ -1153,9 +1206,7 @@ class TradingWindow(QMainWindow):
                     f"{order.amount} {order.currency}",
                     local_time(order.expiration, date=True),
                     order.state.value,
-                    f"{order.net_profit:+} {order.currency}"
-                    if order.net_profit is not None
-                    else "—",
+                    self._order_pnl(order, result),
                     "Practice Auto" if order.auto else "Manual",
                 )
                 for column, value in enumerate(values):
@@ -1163,10 +1214,14 @@ class TradingWindow(QMainWindow):
                     item.setData(Qt.ItemDataRole.UserRole, order.local_id)
                     if column == 5 and order.state is OrderState.UNKNOWN:
                         item.setForeground(QColor("#ad783b"))
-                    if column == 6 and order.net_profit is not None:
-                        item.setForeground(
-                            QColor("#22835b" if order.net_profit >= Decimal(0) else "#ba5947")
-                        )
+                    if column == 6:
+                        sign = result.move if result is not None else order.net_profit
+                        if sign:
+                            item.setForeground(QColor("#22835b" if sign > 0 else "#ba5947"))
+                        if result is not None:
+                            item.setToolTip(
+                                f"Live estimate · entry {order.entry_price} · latest {result.quote}"
+                            )
                     self.order_table.setItem(row, column, item)
                 if selected and selected.local_id == order.local_id:
                     self.order_table.selectRow(row)
@@ -1180,11 +1235,44 @@ class TradingWindow(QMainWindow):
         )
         self._order_selected()
 
+    def _order_pnl(self, order, result) -> str:
+        balance = next(
+            (balance for balance in self.snapshot.balances if balance.id == order.balance_id), None
+        )
+        digits = balance.currency_digits if balance and balance.currency_digits is not None else 2
+        if order.state is OrderState.SETTLED and order.net_profit is not None:
+            return f"{order.net_profit:+.{digits}f} {order.currency}"
+        if order.state is not OrderState.ACCEPTED:
+            return "—"
+        if result is not None:
+            if result.estimated_pnl is None:
+                return "+ · payout unavailable"
+            pnl = result.estimated_pnl
+            sign = "+" if pnl else ""
+            return f"≈ {pnl:{sign}.{digits}f} {order.currency}"
+        now = self.snapshot.now()
+        if now is not None and now >= order.expiration:
+            return "Awaiting settlement"
+        return "Waiting for entry" if order.entry_price is None else "Waiting for price"
+
     def _order_selected(self) -> None:
         order = self._selected_order()
         if order:
             auto = order.auto
             evidence = ""
+            result = next(
+                (
+                    result
+                    for result in self.snapshot.live_results
+                    if result.local_id == order.local_id
+                ),
+                None,
+            )
+            live = (
+                f"\nEntry {order.entry_price} · Latest {result.quote} · Live estimate {self._order_pnl(order, result)}"
+                if result is not None
+                else ""
+            )
             if auto:
                 times = (
                     ("Candle receipt", auto.received_at),
@@ -1212,6 +1300,7 @@ class TradingWindow(QMainWindow):
                 + (f" · {order.error_code}" if order.error_code else "")
                 + f"\nGross return: {order.gross_return if order.gross_return is not None else 'Unknown'} · Net profit: {order.net_profit if order.net_profit is not None else 'Unknown'} {order.currency}"
                 + evidence
+                + live
             )
         else:
             self.order_detail.clear()

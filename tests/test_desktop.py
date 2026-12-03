@@ -14,7 +14,7 @@ from uuid import uuid4
 os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
 
 try:
-    from PySide6.QtCore import QDateTime, QItemSelectionModel, QObject, QTimer, Signal
+    from PySide6.QtCore import QDateTime, QItemSelectionModel, QObject, Qt, QTimer, Signal
     from PySide6.QtTest import QTest
     from PySide6.QtWidgets import QApplication, QFileDialog, QLineEdit, QMessageBox
 
@@ -30,7 +30,7 @@ from support import FIXTURE
 
 from nsl_iqoption.credentials import CredentialStoreError, SavedLogin
 from nsl_iqoption.errors import BrokerError
-from nsl_iqoption.gui_state import DesktopSnapshot
+from nsl_iqoption.gui_state import DesktopSnapshot, LiveOrderResult
 from nsl_iqoption.journal import OrderJournal
 from nsl_iqoption.market_data import PriceStatus, RecordedCandleSource
 from nsl_iqoption.models import (
@@ -58,6 +58,7 @@ if QT_AVAILABLE:
         completed = Signal(str, object, object)
         chart_updated = Signal(str, int, object, object)
         watchlist_updated = Signal(str, object)
+        position_results_updated = Signal(str, object)
         replay_progress = Signal(int, str)
         observe_updated = Signal(object)
         finished = Signal()
@@ -254,6 +255,68 @@ class DesktopTests(unittest.TestCase):
         self.window.otc_filter.setCurrentIndex(2)
         self.assertEqual(self.window.market_table.rowCount(), 0)
         self.assertEqual(len(self.window.snapshot.symbols), 3)
+
+    def test_search_replaces_same_row_in_chart_and_order_ticket(self):
+        binary = self.connected.symbols[0]
+        previous = replace(
+            binary, active_id="200", symbol="ASML.AS", display_name="ASML", otc=False
+        )
+        wanted = replace(binary, active_id="201", symbol="EURUSD", display_name="EURUSD", otc=False)
+        self.worker.snapshot.emit(replace(self.connected, symbols=(previous, wanted)))
+        self.app.processEvents()
+        markets = self.window.market_table
+        markets.selectRow(0)
+        self.assertEqual(self.window._ticket_symbol().symbol, "ASML.AS")
+        self.window.search.setText("eurusd")
+        self.assertEqual(markets.rowCount(), 1)
+        self.assertEqual(self.window._ticket_symbol().symbol, "EURUSD")
+        cell = markets.visualItemRect(markets.item(0, 0)).center()
+        QTest.mouseClick(markets.viewport(), Qt.MouseButton.LeftButton, pos=cell)
+        self.assertEqual(self.window.chart_title.text(), "EURUSD · 1m")
+        self.assertEqual(self.window.market_name.text(), "EURUSD")
+        self.assertEqual(self.worker.chart_requests[-1], {"active_id": "201", "timeframe": 60})
+        self.window.call_button.click()
+        self.window.amount.setText("1.00")
+        self.window.review_button.click()
+        self.assertEqual(self.worker.requests[-1][1]["order_input"].symbol, "201")
+        self.window.search.setText("no results")
+        self.assertIsNone(self.window._ticket_symbol())
+        self.assertFalse(self.window.review_button.isEnabled())
+
+    def test_live_result_repaints_open_order_then_uses_broker_pnl(self):
+        order = replace(
+            self.order,
+            state=OrderState.ACCEPTED,
+            entry_price=Decimal("1.11"),
+            payout_percent=Decimal(85),
+        )
+        snapshot = replace(self.connected, orders=(order,))
+        self.worker.snapshot.emit(snapshot)
+        self.app.processEvents()
+        self.window.market_table.selectRow(1)
+        self.window.order_table.selectRow(0)
+        self.worker.position_results_updated.emit(
+            "123",
+            (LiveOrderResult(order.local_id, Decimal("1.12"), Decimal("0.01"), Decimal("0.85")),),
+        )
+        self.app.processEvents()
+        self.assertEqual(self.window.order_table.item(0, 6).text(), "≈ +0.85 USD")
+        self.assertIn("≈ +0.85 USD", self.window.positions_hint.text())
+        self.assertIn("Entry 1.11 · Latest 1.12", self.window.order_detail.toPlainText())
+        self.worker.position_results_updated.emit(
+            "123",
+            (LiveOrderResult(order.local_id, Decimal("1.10"), Decimal("-0.01"), Decimal(-1)),),
+        )
+        self.app.processEvents()
+        self.assertEqual(self.window.order_table.item(0, 6).text(), "≈ -1.00 USD")
+        self.worker.snapshot.emit(
+            replace(
+                snapshot,
+                orders=(replace(order, state=OrderState.SETTLED, net_profit=Decimal("0.85")),),
+            )
+        )
+        self.app.processEvents()
+        self.assertEqual(self.window.order_table.item(0, 6).text(), "+0.85 USD")
 
     def test_closed_product_cannot_prepare(self):
         self.connect()
@@ -949,6 +1012,52 @@ class WatchlistDesktopTests(unittest.TestCase):
         self.assertIsNone(store.saved)
         self.assertIn("Could not save", self.window.keychain_status.text())
 
+    def test_open_position_stream_updates_result_on_orders_without_chart_or_watch(self):
+        self.window.navigation[1].click()
+        client = self.clients[-1]
+        order = Order(
+            "live-pnl-fixture",
+            "123",
+            "10",
+            "practice",
+            "USD",
+            "79",
+            "AUDUSD",
+            Product.TURBO,
+            "call",
+            Decimal(10),
+            1,
+            2_000_000_040,
+            2_000_000_000,
+            state=OrderState.ACCEPTED,
+            entry_price=Decimal("0.6580"),
+            payout_percent=Decimal(87),
+        )
+        self.worker._loop.call_soon_threadsafe(client.orders.append, order)
+        key = ("79", 60)
+        self.wait_for(
+            lambda: key in client.price_listeners and bool(self.window.snapshot.live_results)
+        )
+        self.assertEqual(self.window.snapshot.watchlist, ())
+        self.assertEqual(self.window.order_table.item(0, 6).text(), "≈ 0.00 USD")
+        candle = Candle(
+            1_999_999_980,
+            2_000_000_040,
+            Decimal("0.6582"),
+            Decimal("0.6583"),
+            Decimal("0.6579"),
+            Decimal("0.6583"),
+        )
+        favorable = CandleUpdate(candle, 2_000_000_002_000_000_000)
+        unfavorable = CandleUpdate(replace(candle, close=Decimal("0.6579")), favorable.at_ns + 1)
+        self.worker._loop.call_soon_threadsafe(client.push, key, favorable)
+        self.wait_for(lambda: self.window.order_table.item(0, 6).text() == "≈ +8.70 USD")
+        self.worker._loop.call_soon_threadsafe(client.push, key, unfavorable)
+        self.wait_for(lambda: self.window.order_table.item(0, 6).text() == "≈ -10.00 USD")
+        settled = replace(order, state=OrderState.SETTLED, net_profit=Decimal(-10))
+        self.worker._loop.call_soon_threadsafe(client.orders.__setitem__, 0, settled)
+        self.wait_for(lambda: self.window.order_table.item(0, 6).text() == "-10.00 USD")
+
     def test_replay_search_favorites_binary_filter_and_window_persist(self):
         self.close_window()
         self.open_window(sign_in=False)
@@ -999,6 +1108,7 @@ class WatchlistDesktopTests(unittest.TestCase):
         self.assertTrue(page.detail.toPlainText())
         self.assertIsNotNone(page.replay_chart.replay_focus)
         self.assertEqual(self.clients[-1].submissions, [])
+
         self.close_window()
         self.open_window(sign_in=False)
         self.window.navigation[PLANS_PAGE].click()

@@ -5,7 +5,7 @@ from dataclasses import dataclass, field
 from decimal import Decimal, InvalidOperation
 
 from .errors import BrokerError
-from .market_data import MarketSnapshot
+from .market_data import MarketSnapshot, PriceStatus
 from .models import Balance, Order, OrderInput, OrderState, Product, SessionState, Symbol
 from .practice import PracticeView
 from .watchlist import WatchItem
@@ -17,6 +17,44 @@ class WatchRow:
     price: MarketSnapshot
     observing: bool = False
     watched: bool = True
+
+
+@dataclass(frozen=True)
+class LiveOrderResult:
+    local_id: str
+    quote: Decimal
+    move: Decimal
+    estimated_pnl: Decimal | None
+
+
+def estimate_open_order(
+    order: Order, price: MarketSnapshot, now: float | None
+) -> LiveOrderResult | None:
+    """Use a fresh underlying quote and a confirmed entry. Settlement stays broker-owned."""
+    series = price.series
+    if (
+        order.state is not OrderState.ACCEPTED
+        or order.entry_price is None
+        or order.direction not in ("call", "put")
+        or now is None
+        or now >= order.expiration
+        or price.status is not PriceStatus.READY
+        or series is None
+        or not series.candles
+        or (order.sent_at is not None and series.server_time < order.sent_at)
+    ):
+        return None
+    quote = series.candles[-1].close
+    move = quote - order.entry_price if order.direction == "call" else order.entry_price - quote
+    if move < 0:
+        pnl = -order.amount
+    elif move == 0:
+        pnl = Decimal(0)
+    else:
+        pnl = (
+            order.amount * order.payout_percent / 100 if order.payout_percent is not None else None
+        )
+    return LiveOrderResult(order.local_id, quote, move, pnl)
 
 
 @dataclass(frozen=True)
@@ -35,6 +73,7 @@ class DesktopSnapshot:
     saved_identifier: str | None = None
     keychain_warning: str | None = None
     practice: PracticeView = field(default_factory=PracticeView)
+    live_results: tuple[LiveOrderResult, ...] = ()
 
     def now(self) -> float | None:
         age = time.monotonic() - self.sampled_at

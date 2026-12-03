@@ -28,6 +28,7 @@ class FakeBroker:
         self.candle_response = None
         self.full_candle_pages = False
         self.history = []
+        self.open_positions = []
         self.requests = []
         self.auth_ok = True
         self.object_acknowledgements = False
@@ -181,6 +182,14 @@ class FakeBroker:
                             {"commissions": [{"active_id": 76, "value": 15}]},
                             rid,
                         )
+                    elif name == "portfolio.get-positions":
+                        rows = [
+                            row
+                            for row in self.open_positions
+                            if row["user_balance_id"] == body["user_balance_id"]
+                            and row["instrument_type"] in body["instrument_types"]
+                        ]
+                        await self.reply(ws, "positions", {"positions": rows}, rid)
                     elif name == "portfolio.get-history-positions":
                         rows = [
                             p

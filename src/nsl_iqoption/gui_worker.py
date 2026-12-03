@@ -11,9 +11,9 @@ from PySide6.QtCore import QThread, Signal
 from .client import IQOptionClient
 from .credentials import CredentialStore, CredentialStoreError, SavedLogin
 from .errors import BrokerError
-from .gui_state import DesktopSnapshot, WatchRow
+from .gui_state import DesktopSnapshot, WatchRow, estimate_open_order
 from .market_data import MarketData, PriceKey
-from .models import AuthChallenge, Balance, Product, Session, SessionState
+from .models import AuthChallenge, Balance, Order, OrderState, Product, Session, SessionState
 from .observe import ObserveCriteria, Observer, ObserveStore, account_risk, resolve_market
 from .plan_store import PlanStore
 from .practice import PracticeAuto
@@ -33,6 +33,7 @@ class BrokerWorker(QThread):
     completed = Signal(str, object, object)
     chart_updated = Signal(str, int, object, object)
     watchlist_updated = Signal(str, object)
+    position_results_updated = Signal(str, object)
     replay_progress = Signal(int, str)
     observe_updated = Signal(object)
 
@@ -66,6 +67,7 @@ class BrokerWorker(QThread):
         self._watch_user: str | None = None
         self._watch_items: tuple[WatchItem, ...] = ()
         self._watch_prices: tuple[PriceKey, ...] = ()
+        self._open_orders: tuple[Order, ...] = ()
         self._chart_key: PriceKey | None = None
         self._market_data: MarketData | None = None
         self._changed_prices: set[PriceKey] = set()
@@ -138,8 +140,16 @@ class BrokerWorker(QThread):
         observe_keys = tuple(item.price_key for item in self._observer.active.values())
         observe_watch = tuple(item.price_key for item in self._observe_watch_items())
         auto_keys = tuple(target.price_key for target in self._practice.targets)
+        open_keys = tuple((order.active_id, 60) for order in self._open_orders)
         self._market_data.subscribe(
-            (*chart_keys, *self._watch_prices, *observe_keys, *observe_watch, *auto_keys),
+            (
+                *chart_keys,
+                *self._watch_prices,
+                *observe_keys,
+                *observe_watch,
+                *auto_keys,
+                *open_keys,
+            ),
             connected=self._client.state is SessionState.CONNECTED,
         )
 
@@ -176,6 +186,12 @@ class BrokerWorker(QThread):
         self._price_flush = None
         if self._stopping or self._client.state is not SessionState.CONNECTED:
             return
+        if self._client.user_id is not None and any(
+            (order.active_id, 60) in changed for order in self._open_orders
+        ):
+            self.position_results_updated.emit(
+                self._client.user_id, self._position_results(self._broker_time())
+            )
         if self._chart_key in changed:
             series, error = self._market_data.cached(self._chart_key)
             if series is not None or error is not None:
@@ -692,6 +708,7 @@ class BrokerWorker(QThread):
         self._sync_observe()
         server_time = self._broker_time()
         orders = tuple(client.list_orders())
+        self._open_orders = tuple(order for order in orders if order.state is OrderState.ACCEPTED)
         self._practice.maintain(server_time, orders)
         self._subscribe_prices()
         if user_changed:
@@ -712,8 +729,18 @@ class BrokerWorker(QThread):
                 saved_identifier=self._saved_identifier,
                 keychain_warning=self._keychain_warning,
                 practice=self._practice.view(server_time, orders),
+                live_results=self._position_results(server_time),
             )
         )
+
+    def _position_results(self, server_time: float | None):
+        results = []
+        for order in self._open_orders:
+            price = self._market_data.snapshot((order.active_id, 60), server_time)
+            result = estimate_open_order(order, price, server_time)
+            if result is not None:
+                results.append(result)
+        return tuple(results)
 
     async def _poll(self) -> None:
         while True:

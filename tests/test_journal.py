@@ -85,7 +85,7 @@ class JournalTests(unittest.TestCase):
 
     def test_legacy_manual_payload_survives_auto_migration(self):
         legacy = asdict(self.order)
-        for column in ("auto", "acknowledged_at", "settled_at"):
+        for column in ("auto", "acknowledged_at", "settled_at", "entry_price", "payout_percent"):
             del legacy[column]
         with self.journal.db:
             self.journal.db.execute(
