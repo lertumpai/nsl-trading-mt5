@@ -1,6 +1,6 @@
 # NSL IQ Option
 
-Python broker adapter with a native desktop GUI and interactive terminal implementing [spec.md](spec.md). It supports credential login, practice/real balance selection, dynamic binary/turbo symbol discovery, manual CALL/PUT orders, a durable SQLite order journal, and settlement/history recovery.
+Python broker adapter with a native desktop GUI and interactive terminal. It supports credential login, practice/real balance selection, dynamic binary/turbo symbol discovery, manual CALL/PUT orders, a durable SQLite order journal, and settlement/history recovery. See the [redesign specification and implementation tasks](.spec/spec_1/spec.md).
 
 The protocol is based on public client source and authenticated broker checks. **Login, balances, binary/turbo discovery, all five EURUSD chart timeframes, and a user-approved one-minute EURUSD practice order (acceptance, settlement/history, and journal recovery) were verified against IQ Option on 2026-10-13.** Account verification challenges are detected and reported; OTP completion is not implemented until its actual flow is verified. See [protocol evidence and limitations](docs/protocol.md).
 
