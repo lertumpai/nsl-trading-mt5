@@ -4,7 +4,7 @@ from bisect import bisect_left
 from collections import Counter
 from collections.abc import Callable
 from dataclasses import dataclass, replace
-from datetime import date, datetime
+from datetime import date, datetime, timedelta
 from decimal import ROUND_CEILING, ROUND_HALF_UP, Decimal, localcontext
 from hashlib import sha256
 from time import time
@@ -12,11 +12,12 @@ from typing import TYPE_CHECKING
 
 from .models import Candle, CandleSeries, Product, Symbol
 from .opening_range import FRAME, NEW_YORK, USOpenSession
-from .plans import RiskLimits
+from .plans import PlanSettings, RiskLimits, Strategy
 from .replay_data import MarketRecording, ReplayDataset
 from .risk import RiskSnapshot, check_risk
-from .technical import BOLLINGER_WARMUP, Direction, Signal, bollinger_rsi
-from .watch_rank import MIN_LABELS, RankedCandidate, WatchRanker
+from .technical import BOLLINGER_WARMUP, Direction, FocusStrategy, Signal, bollinger_rsi, evaluate
+from .watch_ml import ML_SEED_DAYS, WatchMLRanker
+from .watch_rank import RankedCandidate, WatchRanker
 
 if TYPE_CHECKING:
     from .client import IQOptionClient
@@ -54,6 +55,8 @@ class BacktestRequest:
     max_recovery_steps: int | None = None
     session_hours: int = 2
     every_bar: bool = False
+    machine_learning: bool = False
+    focus: FocusStrategy | None = None
 
     def __post_init__(self):
         if self.end < self.start:
@@ -62,6 +65,12 @@ class BacktestRequest:
             raise ValueError("Choose one or more distinct symbols in priority order.")
         if self.watch and (len(self.symbols) != 5 or not self.martingale):
             raise ValueError("The one-minute watch needs five distinct FX symbols and Martingale.")
+        if self.focus is not None and (
+            self.symbols != ("EURUSD",) or self.watch or self.martingale
+        ):
+            raise ValueError("EURUSD Focus uses only EURUSD and a fixed $1 stake.")
+        if self.machine_learning and not self.watch:
+            raise ValueError("Online ML ranking requires the five-pair Watch plan.")
         if self.session_hours not in (2, 3):
             raise ValueError("Choose a US Open window of two or three hours.")
         if self.every_bar and (not self.watch or self.minimum_win_percent):
@@ -89,7 +98,15 @@ class BacktestRequest:
 
     @property
     def frame(self) -> int:
-        return 60 if self.watch else FRAME
+        return 60 if self.watch or self.focus is not None else FRAME
+
+    @property
+    def uses_ml(self) -> bool:
+        return self.machine_learning or self.focus is FocusStrategy.ML
+
+    @property
+    def includes_opening_minute(self) -> bool:
+        return self.every_bar or self.focus is not None
 
 
 def recovery_stake(debt: Decimal, payout: Decimal) -> Decimal:
@@ -188,12 +205,18 @@ class BacktestReport:
     unfinished: tuple[date, ...]
     news_available: bool
     recovery_debt: Decimal = Decimal(0)
+    ml_seed_labels: int = 0
+    ml_seed_sessions: int = 0
 
-    def metrics(self, *, symbol: str | None = None, since: date | None = None) -> Metrics:
+    def metrics(
+        self, *, symbol: str | None = None, since: date | None = None, until: date | None = None
+    ) -> Metrics:
         records = tuple(
             row
             for row in self.decisions
-            if (symbol is None or row.symbol == symbol) and (since is None or row.day >= since)
+            if (symbol is None or row.symbol == symbol)
+            and (since is None or row.day >= since)
+            and (until is None or row.day <= until)
         )
         trades = sorted((row for row in records if row.pnl is not None), key=lambda row: row.expiry)
         outcomes = Counter(row.pnl.compare(Decimal(0)) for row in trades)
@@ -290,13 +313,16 @@ async def load_iq_recordings(
     markets = {item.symbol: item for item in catalog.symbols if item.product is Product.TURBO}
     selection = []
     now = client.transport.clock.now()
+    history_start = (
+        request.start - timedelta(days=ML_SEED_DAYS) if request.uses_ml else request.start
+    )
     for symbol in request.symbols:
         if symbol not in markets:
             raise ValueError(f"{symbol} is absent from the regular Turbo catalog.")
         sessions = [
             session
             for _, session in USOpenSession.between(
-                request.start, request.end, symbol, hours=request.session_hours
+                history_start, request.end, symbol, hours=request.session_hours
             )
             if session.end <= now
         ]
@@ -315,7 +341,7 @@ async def load_iq_recordings(
         }
         start, end = min(wanted), sessions[-1].end
         candles = {}
-        if request.watch:
+        if frame == 60:
             if frame not in market.expiration_seconds:
                 raise ValueError(f"{market.symbol} has no advertised one-minute Turbo expiry.")
             for idx, session in enumerate(reversed(sessions), 1):
@@ -398,6 +424,24 @@ def run_backtest(
     net = Decimal(0)
     recovery = RecoveryState() if request.martingale else None
     ranker = WatchRanker() if request.watch else None
+    ml_seed_labels = ml_seed_sessions = 0
+    if request.uses_ml:
+        ranker = WatchMLRanker(request.symbols)
+        seed_start = request.start - timedelta(days=ML_SEED_DAYS)
+        seed_end = request.start - timedelta(days=1)
+        seed_sessions = USOpenSession.between(
+            seed_start, seed_end, request.symbols[0], hours=request.session_hours
+        )
+        for _, session in seed_sessions:
+            if session.end > cutoff:
+                continue
+            previous_labels = ranker.labels
+            for at in range(session.start, session.end + request.frame, request.frame):
+                ranker.advance(tapes, at)
+                if at < session.end:
+                    ranker.rank(tapes, at)
+            ml_seed_sessions += ranker.labels > previous_labels
+        ml_seed_labels = ranker.labels
     for index, (day, session) in enumerate(sessions, 1):
         if session.end > cutoff:
             unfinished.append(day)
@@ -422,6 +466,8 @@ def run_backtest(
         tuple(unfinished),
         news_available,
         recovery.debt if recovery else Decimal(0),
+        ml_seed_labels,
+        ml_seed_sessions,
     )
 
 
@@ -437,7 +483,9 @@ def _run_session(day, session, request, tapes, news, funds, recovery, ranker):
     limits = replace(
         LIMITS,
         minimum_payout=request.payout,
-        daily_loss=funds + BASE_STAKE if recovery else LIMITS.daily_loss,
+        daily_loss=funds + BASE_STAKE
+        if recovery or request.focus is not None
+        else LIMITS.daily_loss,
     )
     terms = {
         symbol: replace(
@@ -446,12 +494,19 @@ def _run_session(day, session, request, tapes, news, funds, recovery, ranker):
         for symbol, tape in tapes.items()
     }
     frame = request.frame
-    minimum_probability = float(request.minimum_win_percent / 100)
-    if request.every_bar and ranker.overall.total < MIN_LABELS:
+    minimum_probability = (
+        0.55 if request.focus is FocusStrategy.ML else float(request.minimum_win_percent / 100)
+    )
+    trend = None
+    if request.focus in (FocusStrategy.SMA_BREAKOUT, FocusStrategy.SMA_PULLBACK):
+        tape = tapes["EURUSD"]
+        style = Strategy.TREND if request.focus is FocusStrategy.SMA_BREAKOUT else Strategy.PULLBACK
+        trend = PlanSettings(tape.market.active_id, "EURUSD", Product.TURBO, frame, 1, style)
+    if request.every_bar and not ranker.ready:
         for at in range(session.start - WATCH_SEED_MINUTES * frame, session.start, frame):
             ranker.advance(tapes, at)
             ranker.rank(tapes, at)
-    first = session.start if request.every_bar else session.start + frame
+    first = session.start if request.includes_opening_minute else session.start + frame
     for at in range(first, session.end + frame, frame):
         if pending is not None and pending.expiry == at:
             price, proxy = tapes[pending.symbol].settlement(at)
@@ -499,11 +554,14 @@ def _run_session(day, session, request, tapes, news, funds, recovery, ranker):
                     pick.symbol,
                     Signal(
                         pick.direction,
-                        "WATCH_TOP_RANKED",
+                        "ML_TOP_RANKED" if request.uses_ml else "WATCH_TOP_RANKED",
                         f"Estimated win probability {pick.probability:.1%}.",
                     ),
                 ),
             )
+        elif trend is not None:
+            signals = (("EURUSD", evaluate(trend, tapes["EURUSD"].history(at), at)),)
+            ready.update(symbol for symbol, signal in signals if signal.ready)
         else:
             signals = tuple(
                 (symbol, bollinger_rsi(tape.history(at))) for symbol, tape in tapes.items()

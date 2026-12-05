@@ -16,6 +16,13 @@ class Direction(StrEnum):
     WAIT = "WAIT"
 
 
+class FocusStrategy(StrEnum):
+    BOLLINGER_RSI = "Bollinger + RSI reversal"
+    SMA_BREAKOUT = "SMA trend breakout"
+    SMA_PULLBACK = "SMA trend pullback"
+    ML = "Online ML with 55% floor"
+
+
 @dataclass(frozen=True)
 class Signal:
     direction: Direction

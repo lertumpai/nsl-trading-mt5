@@ -8,6 +8,7 @@ from pathlib import Path
 
 from .errors import BrokerError
 from .replay_data import ReplayDataset
+from .technical import FocusStrategy
 from .turbo_backtest import DEFAULT_SYMBOLS, PAYOUT, STARTING_FUNDS, BacktestRequest, run_backtest
 from .turbo_report import write_report
 from .watch_rank import WATCH_SYMBOLS
@@ -39,6 +40,14 @@ def main() -> None:
         "--watch", action="store_true", help="One-minute watch of five FX pairs with Martingale."
     )
     parser.add_argument(
+        "--ml", action="store_true", help="Rank Watch trades with online logistic regression."
+    )
+    parser.add_argument(
+        "--eurusd-strategy",
+        choices=tuple(item.name.lower().replace("_", "-") for item in FocusStrategy),
+        help="Evaluate one named EURUSD one-minute strategy with a fixed stake.",
+    )
+    parser.add_argument(
         "--every-bar",
         action="store_true",
         help="Watch from the first minute and include news windows.",
@@ -60,11 +69,17 @@ def main() -> None:
     parser.add_argument("--output", type=Path, required=True, help="Markdown output path.")
     args = parser.parse_args()
     try:
-        watch = args.watch or args.every_bar
+        watch = args.watch or args.every_bar or args.ml
+        focus = (
+            FocusStrategy[args.eurusd_strategy.upper().replace("-", "_")]
+            if args.eurusd_strategy
+            else None
+        )
+        default_symbols = ("EURUSD",) if focus else WATCH_SYMBOLS if watch else DEFAULT_SYMBOLS
         request = BacktestRequest(
             args.start,
             args.end,
-            tuple(args.symbol or (WATCH_SYMBOLS if watch else DEFAULT_SYMBOLS)),
+            tuple(args.symbol or default_symbols),
             args.payout,
             martingale=args.martingale or watch,
             starting_funds=args.bankroll,
@@ -73,6 +88,8 @@ def main() -> None:
             max_recovery_steps=args.max_recovery_steps,
             session_hours=args.session_hours,
             every_bar=args.every_bar,
+            machine_learning=args.ml,
+            focus=focus,
         )
         groups = [args.recording]
         if args.comparison_recording:

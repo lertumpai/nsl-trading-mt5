@@ -54,6 +54,10 @@ class WatchRanker:
         self.per_symbol = defaultdict(Outcomes)
         self.previous: dict[str, tuple[Bucket, Decimal]] = {}
 
+    @property
+    def ready(self) -> bool:
+        return self.overall.total >= MIN_LABELS
+
     def advance(self, tapes: Mapping[str, PriceTape], at: int) -> None:
         for symbol, (bucket, entry) in self.previous.items():
             price, _ = tapes[symbol].settlement(at)
@@ -75,7 +79,7 @@ class WatchRanker:
                 observed[symbol] = bucket, entry
         self.previous = observed
         ready = frozenset(observed)
-        if len(observed) != len(tapes) or self.overall.total < MIN_LABELS:
+        if len(observed) != len(tapes) or not self.ready:
             return (), ready
 
         global_prior = self.overall.probabilities((1 / 3, 1 / 3), 3)
@@ -91,6 +95,14 @@ class WatchRanker:
 
 
 def _bucket(bars: Sequence[Candle]) -> Bucket | None:
+    values = watch_candle_stats(bars)
+    if values is None:
+        return None
+    _, z_score, rsi = values
+    return bisect_right((-2, -1, 1, 2), z_score), bisect_right((20, 40, 60, 80), rsi)
+
+
+def watch_candle_stats(bars: Sequence[Candle]) -> tuple[list[float], float, float] | None:
     if len(bars) < BOLLINGER_WARMUP or any(a.end != b.start for a, b in pairwise(bars)):
         return None
     closes = [float(bar.close) for bar in bars]
@@ -107,4 +119,4 @@ def _bucket(bars: Sequence[Candle]) -> Bucket | None:
         gain = (gain * (period - 1) + max(change, 0)) / period
         loss = (loss * (period - 1) + max(-change, 0)) / period
     rsi = 100 * gain / (gain + loss) if gain + loss else 50
-    return bisect_right((-2, -1, 1, 2), z_score), bisect_right((20, 40, 60, 80), rsi)
+    return closes, z_score, rsi

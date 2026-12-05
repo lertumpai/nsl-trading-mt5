@@ -81,8 +81,11 @@ def _watch_rules(reports: Sequence[BacktestReport]) -> list[str]:
     last_day = max(row.day for row in report.coverage)
     signed_net = f"{'-' if metrics.net < 0 else '+'}${abs(metrics.net):,.2f}"
     every_bar = report.request.every_bar
+    ml = report.request.machine_learning
     return [
-        "# US Open · 1-minute Watch + Martingale",
+        "# US Open · 1-minute ML Watch + Martingale"
+        if ml
+        else "# US Open · 1-minute Watch + Martingale",
         "",
         (
             f"**ช่วงทดสอบ {report.request.start} ถึง {last_day} ET** ทุนและผลของแต่ละหน้าต่างอยู่ในตารางด้านล่าง"
@@ -100,11 +103,18 @@ def _watch_rules(reports: Sequence[BacktestReport]) -> list[str]:
             "ช่วง EDT เริ่ม 20:30 เวลาไทย และช่วง EST เริ่ม 21:30 เวลาไทย [NYSE Trading Hours](https://www.nyse.com/trade/hours-calendars)"
         ),
         (
-            "2. รอแท่ง 1 นาทีปิดต่อเนื่อง 60 แท่งของแต่ละคู่ คำนวณตำแหน่งราคาปิดเทียบกรอบ Bollinger "
+            "2. ใช้แท่ง 1 นาทีที่ปิดแล้ว 60 แท่ง คำนวณ Bollinger, RSI, การเปลี่ยนราคา 1/3/10 นาที, "
+            "ขนาดตัวแท่งและความผันผวน พร้อมรหัสคู่เงินและเวลาจากเปิดตลาด"
+            if ml
+            else "2. รอแท่ง 1 นาทีปิดต่อเนื่อง 60 แท่งของแต่ละคู่ คำนวณตำแหน่งราคาปิดเทียบกรอบ Bollinger "
             "จาก SMA 20 และส่วนเบี่ยงเบนมาตรฐาน กับ Wilder RSI 4 แล้วจัดกลุ่มตามระดับของทั้งสองตัวชี้วัด"
         ),
         (
-            "3. ประเมินโอกาสจบขึ้นและลงในแท่งถัดไปจากผลที่รู้แล้วของคู่และกลุ่มเดียวกัน "
+            "3. ฝึก multinomial logistic regression จากผลขึ้น ลง และเสมอในช่วงก่อนเริ่มทดสอบ "
+            "จากนั้นเรียนแบบออนไลน์เมื่อราคาหมดอายุทราบแล้ว เริ่มจัดอันดับเมื่อมีข้อมูลครบห้าคู่และเรียนอย่างน้อย 1,000 ตัวอย่าง "
+            "[การประเมินข้อมูลตามลำดับเวลา](https://scikit-learn.org/stable/modules/generated/sklearn.model_selection.TimeSeriesSplit.html)"
+            if ml
+            else "3. ประเมินโอกาสจบขึ้นและลงในแท่งถัดไปจากผลที่รู้แล้วของคู่และกลุ่มเดียวกัน "
             "ปรับค่าประมาณเข้าหาสถิติรวมเมื่อข้อมูลน้อย เริ่มจัดอันดับเมื่อมีผลสังเกตอย่างน้อย 100 ตัวอย่างและมีข้อมูลครบห้าคู่"
         ),
         (
@@ -159,7 +169,14 @@ def render_report(reports: Sequence[BacktestReport]) -> str:
         ),
         "",
     ]
-    if reports and reports[0].request.watch:
+    if reports and reports[0].request.focus is not None:
+        lines = [
+            "# EUR/USD · 1-minute Focus backtest",
+            "",
+            "ทดสอบ EUR/USD แบบ non-OTC ในช่วงเปิดตลาดสหรัฐฯ จากแท่งที่ปิดแล้วและสัญญาจำลอง 60 วินาที ใช้เงินลง $1 คงที่",
+            "",
+        ]
+    elif reports and reports[0].request.watch:
         lines = _watch_rules(reports)
         if len(reports) > 1:
             lines += [
@@ -181,9 +198,9 @@ def render_report(reports: Sequence[BacktestReport]) -> str:
         metrics = report.metrics()
         breakeven = 100 / (Decimal(1) + request.payout / 100)
         proxy_count = sum(row.proxy and row.pnl is not None for row in report.decisions)
-        currency = "USD" if request.martingale else "R"
-        sizing = "Martingale" if request.martingale else "Fixed stake"
-        extra = "ไม้ใหญ่สุด (USD)" if request.martingale else "Payout −5 จุด (R)**"
+        currency = "USD" if request.martingale or request.focus is not None else "R"
+        sizing = request.focus or ("Martingale" if request.martingale else "Fixed stake")
+        extra = "ไม้ใหญ่สุด (USD)" if request.martingale else f"Payout −5 จุด ({currency})**"
         lines += [
             f"## รอบ {index} · {sizing} · {request.session_hours} ชั่วโมง · {request.start} ถึง {request.end} ET",
             "",
@@ -202,6 +219,8 @@ def render_report(reports: Sequence[BacktestReport]) -> str:
         ]
         if request.martingale:
             lines += _martingale_notes(report, metrics)
+        elif request.focus is not None:
+            lines.append("- ใช้ $1 คงที่ต่อไม้ เปิดพร้อมกันสูงสุด 1 ไม้ ข้ามช่วง ±10 นาทีรอบข่าวที่อยู่ในชุดข้อมูล")
         else:
             lines += [
                 (
@@ -209,7 +228,7 @@ def render_report(reports: Sequence[BacktestReport]) -> str:
                     "พักคู่เดิม 15 นาที หยุดเมื่อแพ้ติดกัน 2 ไม้หรือถ้าแพ้ไม้ใหม่แล้วสุทธิจะต่ำกว่า −2R"
                 )
             ]
-        if request.watch:
+        if request.watch or request.uses_ml:
             ranked = Counter(row.ranked_outcome for row in report.decisions)
             resolved = ranked["WIN"] + ranked["LOSS"]
             rate = f"{ranked['WIN'] / resolved:.2%}" if resolved else "—"
@@ -218,7 +237,29 @@ def render_report(reports: Sequence[BacktestReport]) -> str:
                 f"ชนะ {ranked['WIN']:,} แพ้ {ranked['LOSS']:,} เสมอ {ranked['DRAW']:,} "
                 f"ไม่ทราบผล {ranked['UNKNOWN']:,} อัตราชนะเมื่อไม่นับเสมอ **{rate}**"
             )
-            if request.minimum_win_percent:
+            if request.uses_ml:
+                lines.append(
+                    f"- โมเดลเรียนก่อนเริ่มทดสอบ **{report.ml_seed_labels:,} ตัวอย่าง** "
+                    f"จาก **{report.ml_seed_sessions} รอบ** แล้วอัปเดตต่อเมื่อผลของแต่ละนาทีทราบแล้ว"
+                )
+                predictions = [
+                    (row.ranking[0].probability, row.ranked_outcome == "WIN")
+                    for row in report.decisions
+                    if row.ranking and row.ranked_outcome != "UNKNOWN"
+                ]
+                if predictions:
+                    average = sum(score for score, _ in predictions) / len(predictions)
+                    observed = sum(win for _, win in predictions) / len(predictions)
+                    brier = sum((score - win) ** 2 for score, win in predictions) / len(predictions)
+                    lines.append(
+                        f"- คะแนนชนะเฉลี่ยของอันดับหนึ่ง **{average:.2%}** อัตราชนะที่สังเกตรวมผลเสมอในตัวหาร "
+                        f"**{observed:.2%}** และ Brier score **{brier:.4f}** "
+                        "[นิยาม Brier score](https://scikit-learn.org/stable/modules/generated/sklearn.metrics.brier_score_loss.html)"
+                    )
+            floor = request.minimum_win_percent or (
+                Decimal(55) if request.focus and request.uses_ml else Decimal(0)
+            )
+            if floor:
                 rejected = metrics.skips["SCORE_BELOW_MIN"]
                 qualified = Counter(
                     row.ranked_outcome for row in report.decisions if row.code != "SCORE_BELOW_MIN"
@@ -226,7 +267,7 @@ def render_report(reports: Sequence[BacktestReport]) -> str:
                 rated = qualified["WIN"] + qualified["LOSS"]
                 qualified_rate = f"{qualified['WIN'] / rated:.2%}" if rated else "—"
                 lines.append(
-                    f"- เข้าพิจารณาเมื่อคะแนนอันดับหนึ่ง **≥ {request.minimum_win_percent:g}%** "
+                    f"- เข้าพิจารณาเมื่อคะแนน **≥ {floor:g}%** "
                     f"ผ่านเกณฑ์ **{metrics.signals - rejected:,} จาก {metrics.signals:,} นาที** "
                     f"อัตราชนะของกลุ่มที่ผ่านเกณฑ์โดยไม่นับเสมอ **{qualified_rate}** ก่อนกรองข่าวและทุน"
                 )
@@ -252,7 +293,7 @@ def render_report(reports: Sequence[BacktestReport]) -> str:
             else "อัตราชนะ* หารด้วยจำนวนชนะและแพ้ ส่วนกำไรต่อไม้รวมไม้เสมอ"
             if request.martingale
             else (
-                "อัตราชนะ* หารด้วยจำนวนชนะและแพ้ ส่วน R/ไม้รวมไม้เสมอ "
+                f"อัตราชนะ* หารด้วยจำนวนชนะและแพ้ ส่วน {currency}/ไม้รวมไม้เสมอ "
                 "Payout −5 จุด** ประเมินผลตอบแทนของไม้ชุดเดิมโดยลดกำไรของไม้ชนะ 0.05R ต่อไม้"
             ),
             "",
@@ -272,7 +313,7 @@ def render_report(reports: Sequence[BacktestReport]) -> str:
             usable = [row.day for row in daily if row.candles]
             candles = sum(row.candles for row in daily) / sum(row.expected for row in daily)
             ready = sum(row.ready for row in daily) / sum(
-                row.expected - (not request.every_bar) for row in daily
+                row.expected - (not request.includes_opening_minute) for row in daily
             )
             dates = f"{usable[0]} ถึง {usable[-1]}" if usable else "—"
             lines.append(
@@ -299,7 +340,13 @@ def write_report(path: Path, reports: Sequence[BacktestReport]) -> tuple[Path, P
     coverage = path.with_name(f"{path.stem}-coverage.csv")
     path.parent.mkdir(parents=True, exist_ok=True)
     martingale = any(report.request.martingale for report in reports)
-    watch = any(report.request.watch for report in reports)
+    usd = martingale or any(report.request.focus is not None for report in reports)
+    watch = any(report.request.watch or report.request.uses_ml for report in reports)
+    ranking_label = (
+        "five_pair_ranking"
+        if any(report.request.watch for report in reports)
+        else "candidate_ranking"
+    )
     sizing_headers = (
         (
             "stake_usd",
@@ -311,9 +358,7 @@ def write_report(path: Path, reports: Sequence[BacktestReport]) -> tuple[Path, P
         if martingale
         else ()
     )
-    watch_headers = (
-        ("estimated_win_probability", "ranked_outcome", "five_pair_ranking") if watch else ()
-    )
+    watch_headers = ("estimated_win_probability", "ranked_outcome", ranking_label) if watch else ()
     with decisions.open("w", encoding="utf-8", newline="") as stream:
         writer = csv.writer(stream)
         writer.writerow(
@@ -328,7 +373,7 @@ def write_report(path: Path, reports: Sequence[BacktestReport]) -> tuple[Path, P
                 "detail",
                 "entry_quote",
                 "settlement_quote",
-                "net_usd" if martingale else "net_r",
+                "net_usd" if usd else "net_r",
                 "price_evidence",
                 *sizing_headers,
                 *watch_headers,

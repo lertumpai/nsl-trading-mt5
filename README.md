@@ -52,6 +52,10 @@ The Watch controls default to a 55% estimated win chance and three recovery step
 
 For an entry on every ready minute, select **Every candle** and a two-hour or three-hour US Open window. The sizing fields accept the bankroll, assumed payout and number of recovery steps, and show the cash needed to place the last recovery stake. To reproduce the [nine-recovery-step comparison](reports/us-open-1m-watch5-every-candle-9-recovery-2026-ytd.md), pass `--every-bar --session-hours 2 --compare-session-hours 3 --bankroll 2189.96 --max-recovery-steps 9` with five one-minute recordings that cover the three-hour window and its 80-minute warm-up.
 
+Select **Online logistic regression (ML)** as the Watch decision model or add `--ml` to the terminal backtest. The model estimates the next minute's up, down and tie probabilities and updates after expiry. Recordings can include the 31 calendar days before the start date for initial training. The [ML backtest](reports/us-open-1m-ml-watch5-9-recovery-2026-ytd.md) uses pre-training data from December 2025 and the same 2026 trade settings.
+
+Choose **EURUSD Focus · 1m · fixed $1** to test one of four entry rules on EUR/USD. The [EUR/USD technique study](reports/us-open-eurusd-1m-techniques-2026-ytd.md) ranks these rules on January–August 2026 and shows their September–December test results at an assumed 83% payout. Reproduce the study with `.venv/bin/python -m nsl_iqoption.eurusd_study --recording .runtime/us-open-ml-session3-m1-eurusd-2026-ytd.json --output reports/us-open-eurusd-1m-techniques-2026-ytd.md`.
+
 Run both sets of saved recordings with the terminal command below. The comparison uses IQ Option candles alone.
 
 ```sh

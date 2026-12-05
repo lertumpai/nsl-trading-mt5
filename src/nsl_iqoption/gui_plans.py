@@ -42,6 +42,7 @@ from .opening_range import EXPIRY_MINUTES, FRAME, NEW_YORK, OpeningRangeStrategy
 from .plans import PlanSettings, RiskLimits, Strategy, StrategyParameters, TradePlan
 from .replay import ReplayReport
 from .replay_workspace import RecordingMarket, ReplayChartResult, ReplaySelection, ReplayView
+from .technical import FocusStrategy
 from .turbo_backtest import (
     DEFAULT_SYMBOLS,
     PAYOUT,
@@ -388,12 +389,22 @@ class PlansPage(QWidget):
         panel, content = card()
         form = QFormLayout()
         self.backtest_symbols = QLineEdit(", ".join(DEFAULT_SYMBOLS))
+        self._backtest_prior_symbols: str | None = None
         form.addRow("FX symbols in priority order", self.backtest_symbols)
         self.backtest_sizing = QComboBox()
         self.backtest_sizing.addItem("Fixed stake", False)
         self.backtest_sizing.addItem("Martingale · recover losses + $1", True)
         self.backtest_sizing.addItem("1m Watch · 5 pairs · Martingale", "watch")
+        self.backtest_sizing.addItem("EURUSD Focus · 1m · fixed $1", "focus")
         form.addRow("Plan", self.backtest_sizing)
+        self.backtest_focus_strategy = QComboBox()
+        for strategy in FocusStrategy:
+            self.backtest_focus_strategy.addItem(str(strategy), strategy)
+        form.addRow("EURUSD entry", self.backtest_focus_strategy)
+        self.backtest_decision_model = QComboBox()
+        self.backtest_decision_model.addItem("Historical frequency", False)
+        self.backtest_decision_model.addItem("Online logistic regression (ML)", True)
+        form.addRow("Watch decision model", self.backtest_decision_model)
         self.backtest_bankroll = _money(float(STARTING_FUNDS), 1, 1_000_000)
         form.addRow("Starting bankroll", self.backtest_bankroll)
         self.backtest_payout = _money(float(PAYOUT), 1, 100)
@@ -429,6 +440,8 @@ class PlansPage(QWidget):
         self.backtest_plan_note = label("", "muted", wrap=True)
         content.addWidget(self.backtest_plan_note)
         self.backtest_sizing.currentIndexChanged.connect(self._backtest_mode_changed)
+        self.backtest_decision_model.currentIndexChanged.connect(self._backtest_mode_changed)
+        self.backtest_focus_strategy.currentIndexChanged.connect(self._backtest_mode_changed)
         self.backtest_every_bar.toggled.connect(self._backtest_mode_changed)
         self.backtest_hours.currentIndexChanged.connect(self._backtest_mode_changed)
         self.backtest_max_recovery.valueChanged.connect(self._backtest_mode_changed)
@@ -468,8 +481,13 @@ class PlansPage(QWidget):
         return page
 
     def _backtest_mode_changed(self) -> None:
-        watch = self.backtest_sizing.currentData() == "watch"
+        mode_value = self.backtest_sizing.currentData()
+        watch = mode_value == "watch"
+        focus = mode_value == "focus"
         every_bar = watch and self.backtest_every_bar.isChecked()
+        self.backtest_decision_model.setEnabled(watch)
+        self.backtest_focus_strategy.setEnabled(focus)
+        self.backtest_symbols.setEnabled(not focus)
         self.backtest_every_bar.setEnabled(watch)
         self.backtest_min_win.setEnabled(watch and not every_bar)
         self.backtest_max_recovery.setEnabled(watch)
@@ -480,13 +498,38 @@ class PlansPage(QWidget):
             lost, stake = capital_after_losses(steps, payout)
             capital = f"{steps} losses cost ${lost:,.2f} · with the next stake ${lost + stake:,.2f}"
         self.backtest_capital_note.setText(capital)
-        default = ", ".join(WATCH_SYMBOLS if watch else DEFAULT_SYMBOLS)
-        if self.backtest_symbols.text() in (", ".join(DEFAULT_SYMBOLS), ", ".join(WATCH_SYMBOLS)):
-            self.backtest_symbols.setText(default)
-        mode = "1m bars and expiry · rank five pairs each minute" if watch else "5m bars and expiry"
+        if focus:
+            if self._backtest_prior_symbols is None:
+                self._backtest_prior_symbols = self.backtest_symbols.text()
+            self.backtest_symbols.setText("EURUSD")
+        else:
+            if self._backtest_prior_symbols is not None:
+                self.backtest_symbols.setText(self._backtest_prior_symbols)
+                self._backtest_prior_symbols = None
+            if self.backtest_symbols.text() in (
+                ", ".join(DEFAULT_SYMBOLS),
+                ", ".join(WATCH_SYMBOLS),
+            ):
+                self.backtest_symbols.setText(
+                    ", ".join(WATCH_SYMBOLS if watch else DEFAULT_SYMBOLS)
+                )
+        mode = (
+            "EURUSD · 1m bars and expiry"
+            if focus
+            else "1m bars and expiry · rank five pairs each minute"
+            if watch
+            else "5m bars and expiry"
+        )
+        method = (
+            str(self.backtest_focus_strategy.currentData())
+            if focus
+            else "Online logistic regression"
+            if watch and self.backtest_decision_model.currentData()
+            else "Bollinger Bands + RSI"
+        )
         end_hour = 9 + self.backtest_hours.currentData()
         self.backtest_plan_note.setText(
-            f"Bollinger Bands + RSI · US Open 09:30–{end_hour}:30 ET · {mode} · {payout:g}% assumed payout"
+            f"{method} · US Open 09:30–{end_hour}:30 ET · {mode} · {payout:g}% assumed payout"
         )
 
     def _set_backtest_recordings(self, paths: tuple[Path, ...]) -> None:
@@ -519,7 +562,7 @@ class PlansPage(QWidget):
                 self.backtest_to.date().toPython(),
                 symbols,
                 payout=_decimal(self.backtest_payout),
-                martingale=bool(mode),
+                martingale=watch or mode is True,
                 starting_funds=_decimal(self.backtest_bankroll),
                 watch=watch,
                 minimum_win_percent=_decimal(self.backtest_min_win)
@@ -528,6 +571,10 @@ class PlansPage(QWidget):
                 max_recovery_steps=recovery_steps if watch and recovery_steps >= 0 else None,
                 session_hours=self.backtest_hours.currentData(),
                 every_bar=every_bar,
+                machine_learning=watch and bool(self.backtest_decision_model.currentData()),
+                focus=FocusStrategy(self.backtest_focus_strategy.currentData())
+                if mode == "focus"
+                else None,
             )
         except ValueError as error:
             self.message.setText(str(error))
