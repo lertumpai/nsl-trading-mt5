@@ -7,6 +7,11 @@ from datetime import datetime, timezone
 from pathlib import Path
 from zoneinfo import ZoneInfo
 
+from .adapters import Bar
+from .setups import H1, H4
+from .structure import confirmed, find_swings, index_at
+from .watch import chart_wait_overlay, structure_points
+
 ASSETS = Path(__file__).parent / "assets"
 MAX_OVERVIEW = 600
 MAX_REASON = 200
@@ -100,10 +105,37 @@ def verify(report: dict, html: str) -> list[str]:
     return problems
 
 
+def restore_watch_structure(report: dict) -> None:
+    """ผูกระดับจากรายงานเดิมกับแท่ง H4 ที่บันทึกไว้ เมื่อยืนยันตำแหน่งได้"""
+    charts = report.get("charts", {})
+    for watch in report.get("watch", []):
+        if "structure" in watch or watch.get("price_t") is None:
+            continue
+        levels = [level for level in watch.get("levels", []) if level["kind"] == "structure"]
+        if not levels:
+            continue
+        raw = charts.get("watch:" + watch["symbol"], {}).get("tfs", {}).get("H4", [])
+        bars = [Bar(*row[:5]) for row in raw]
+        h4i = index_at(bars, watch["price_t"] + H1, H4)
+        swings = find_swings(bars)
+        highs = confirmed(swings, h4i, "high")[-2:]
+        lows = confirmed(swings, h4i, "low")[-2:]
+        points = structure_points(highs, lows)
+        if [(f"Swing {p['kind'].title()} H4", p["price"]) for p in points] == [
+            (level["name"], level["price"]) for level in levels
+        ]:
+            watch["structure"] = points
+
+
 def render(run_dir: Path) -> tuple[Path, list[str]]:
     run_dir = Path(run_dir)
     report = json.loads((run_dir / "report.json").read_text(encoding="utf-8"))
     issues = merge_narrative(report, run_dir)
+    restore_watch_structure(report)
+    for watch in report.get("watch", []):
+        chart = report.get("charts", {}).get("watch:" + watch["symbol"])
+        if chart:
+            chart["wait_overlay"] = {tf: chart_wait_overlay(watch, chart, tf) for tf in ("H1", "H4")}
     report["tz_shift_sec"] = tz_shift(report)
     tpl = (ASSETS / "report-template.html").read_text(encoding="utf-8")
     lib = (ASSETS / "lightweight-charts.standalone.production.js").read_text(encoding="utf-8")

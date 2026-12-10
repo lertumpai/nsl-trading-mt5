@@ -17,3 +17,6 @@ __pycache__/
 # Account profile and recorded live data (contain account details)
 account-profile.json
 tests/fixtures/live-*/
+./src
+./builds
+./.runtime

@@ -31,13 +31,13 @@ for (const path of process.argv.slice(2)) {
   const report = JSON.parse(fs.readFileSync(path.replace(/report\.html$/, 'report.json'), 'utf8'));
 
   for (const width of [360, 1440]) for (const observer of [false, true]) {
-    const calls = [], chartOptions = [], boxes = new Map();
+    const calls = [], chartOptions = [], markers = [], plots = [], boxes = new Map();
     class Element {
       constructor(id = '') {
         this.id = id; this.dataset = {}; this.style = {}; this.children = []; this.innerHTML = '';
         this.clientWidth = width; this.clientHeight = 500;
-        this.parentElement = {querySelectorAll: () => this.tabs};
-        this.tabs = ['H1', 'H4', 'D1'].map(tf => ({dataset: {tf}, classList: {toggle() {}}}));
+        this.parentElement = {querySelectorAll: () => this.tabs, querySelector: () => null};
+        this.tabs = ['H1', 'H4', 'D1'].map(tf => ({dataset: {tf}, classList: {toggle() {}}, setAttribute() {}}));
       }
       appendChild(child) { this.children.push(child); return child; }
       querySelector(selector) { return selector === '.tip' ? this.children.find(child => child.className === 'tip') : null; }
@@ -54,14 +54,35 @@ for (const path of process.argv.slice(2)) {
     const window = observer ? {IntersectionObserver: Observer} : {};
     const LightweightCharts = {createChart(el, options) {
       chartOptions.push(options);
-      const chart = {timeScale: () => ({setVisibleLogicalRange(range) {
+      let visible, draw;
+      const chart = {timeScale: () => ({logicalToCoordinate: i => (i - visible.from) * width / (visible.to - visible.from + 1),
+      setVisibleLogicalRange(range) {
         assert(range.from <= range.to);
+        visible = range;
+        draw();
       }}), applyOptions() {}, subscribeCrosshairMove(callback) { callback({}); }};
-      chart.addCandlestickSeries = () => ({setData(data) {
+      chart.addCandlestickSeries = opts => {
+        let priceRange;
+        const plot = {texts:[], dashes:[]};
+        plots.push(plot);
+        const canvas = new Proxy({
+          measureText: text => ({width: Array.from(text).length * 6}),
+          fillText: text => plot.texts.push(text),
+          setLineDash: pattern => plot.dashes.push(Array.from(pattern)),
+        }, {get: (target, key) => target[key] || (() => {})});
+        return {setData(data) {
         assert(data.length > 0);
         data.forEach((bar, i) => {if (i) assert(bar.time > data[i - 1].time);});
-      }, attachPrimitive(primitive) { primitive.attached({chart, series: this}); },
-      setMarkers() {}, applyOptions() {}, createPriceLine() {}});
+        const candles = data.filter(bar => bar.open != null);
+        const base = {priceRange:{minValue:Math.min(...candles.map(b=>b.low)),maxValue:Math.max(...candles.map(b=>b.high))}};
+        priceRange = opts.autoscaleInfoProvider(() => base).priceRange;
+      }, priceToCoordinate: p => 80 + 340 * (priceRange.maxValue - p) / (priceRange.maxValue - priceRange.minValue || 1),
+      attachPrimitive(primitive) {
+        primitive.attached({chart, series: this});
+        draw = () => primitive.paneViews()[0].renderer().draw({useBitmapCoordinateSpace: cb =>
+          cb({context:canvas,horizontalPixelRatio:1,verticalPixelRatio:1,bitmapSize:{width,height:500}})});
+      }, setMarkers(items) { markers.push(items); }, applyOptions() {}, createPriceLine() {}};
+      };
       return chart;
     }};
     const context = vm.createContext({document, window, IntersectionObserver: Observer, calls,
@@ -83,19 +104,41 @@ for (const path of process.argv.slice(2)) {
     vm.runInContext(between(app, 'const CHARTS=[];', 'plans.forEach('), context);
     vm.runInContext('const originalMakeChart=makeChart; makeChart=(el,key,plan,tf)=>{calls.push({key,tf});return originalMakeChart(el,key,plan,tf);};', context);
     vm.runInContext(app.slice(app.indexOf('const WACT=')), context);
-    assert.deepEqual(calls.map(call => call.key), report.watch.map(watch => 'watch:' + watch.symbol));
+    assert.deepEqual(calls.map(({key, tf}) => [key, tf]), report.watch.map(watch => {
+      const key = 'watch:' + watch.symbol;
+      return [key, !watch.side_ok && report.charts[key]?.tfs?.H4?.length ? 'H4' : 'H1'];
+    }));
     report.watch.forEach((watch, i) => {
       const box = boxes.get(`wchart-${i}`), note = box.children.find(child => child.className?.startsWith('chart-note'));
       assert.equal(box.dataset.mounted, '1');
       assert(note?.innerHTML.includes(watch.symbol));
       assert(!note.innerHTML.includes('undefined'));
       if (!watch.side_ok) assert(note.innerHTML.includes('รอทิศทางก่อนเข้า'));
+      const key = 'watch:' + watch.symbol, chart = report.charts[key];
+      const initial = calls[i].tf;
+      const chartIndex = tf => calls.findIndex(call => call.key === key && call.tf === tf);
+      const chartTags = tf => markers[chartIndex(tf)];
       box.tabs[1].onclick();
       assert(note.innerHTML.includes('H4'));
-      const before = calls.length;
+      const h4Bars = new Map(chart.tfs.H4.map(bar => [bar[0], bar]));
+      const points = (watch.structure || []).filter(point => h4Bars.has(point.t)).sort((a,b) => a.t-b.t);
+      points.forEach(point => assert.equal(point.price, h4Bars.get(point.t)[point.kind === 'high' ? 2 : 3]));
+      assert.deepEqual(Array.from(chartTags('H4'), tag => tag.time), points.map(point => point.t + report.tz_shift_sec));
+      assert.deepEqual(Array.from(chartTags('H4'), tag => tag.position), points.map(point => point.kind === 'high' ? 'aboveBar' : 'belowBar'));
       box.tabs[0].onclick();
-      assert.equal(calls.length, before, 'Switching back must reuse the H1 chart');
       assert(note.innerHTML.includes('H1'));
+      assert(chartTags('H1').every(tag => !points.some(point => point.label === tag.text)));
+      for (const tf of ['H1', 'H4']) {
+        for (const path of chart.wait_overlay?.[tf]?.scenario || []) {
+          const last = chart.tfs[tf].at(-1);
+          assert.deepEqual(path.pts[0], [last[0], last[4]], 'Path starts at the actual last close');
+          assert(plots[chartIndex(tf)].texts.includes(path.label), 'Path label is drawn in the visible plot');
+          assert(plots[chartIndex(tf)].dashes.some(p => p.join() === '7,5'), 'Path is dashed');
+        }
+      }
+      const before = calls.length;
+      box.tabs[initial === 'H4' ? 1 : 0].onclick();
+      assert.equal(calls.length, before, 'Switching back must reuse the mounted chart');
     });
     assert(chartOptions.every(options => options.autoSize === true));
     assert(chartOptions.every(options => options.rightPriceScale.scaleMargins.top === (width < 600 ? .35 : .25)));

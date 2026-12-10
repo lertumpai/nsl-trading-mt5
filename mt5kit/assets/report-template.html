@@ -75,6 +75,9 @@ tr:last-child td{border-bottom:0}
 .chart-note .note-meta{font-size:11.5px;color:var(--muted);margin-top:3px}
 .chart-note .note-next{font-size:12.5px;margin-top:5px;line-height:1.55;display:-webkit-box;-webkit-line-clamp:2;-webkit-box-orient:vertical;overflow:hidden}
 .chart-note .note-tf{font-size:10.5px;color:var(--muted);border:1px solid var(--line);border-radius:5px;padding:0 5px}
+.note-paths{display:grid;gap:4px;margin-top:7px;font-size:11.5px;line-height:1.45}
+.note-path{padding-left:7px;border-left:2px dashed var(--path-color)}
+.note-path b{color:var(--path-color)}
 .chart-guide{margin-top:8px;font-size:12px;color:var(--muted)}
 .tip{position:absolute;z-index:4;pointer-events:none;background:var(--panel);border:1px solid var(--line);border-radius:10px;padding:6px 9px;font-size:12.5px;max-width:260px;box-shadow:var(--shadow);display:none}
 .plan-details{padding:18px;display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:16px;align-items:start}
@@ -120,8 +123,9 @@ footer{color:var(--muted);font-size:12px;margin:28px 0 40px;text-align:center}
 .lvtable td{padding:5px 4px;font-size:13px} .lvtable td:first-child{color:var(--muted)}
 .dot{display:inline-block;width:10px;height:10px;border-radius:3px;margin-right:6px;vertical-align:-1px}
 .wcard .chart{height:clamp(430px,58vh,680px)}
-.edu svg{width:100%;height:auto;display:block;background:var(--panel2);border-radius:12px;border:1px solid var(--line)}
-.edu .g2{align-items:start}
+.swing-values{display:flex;flex-wrap:wrap;gap:8px 18px;margin-top:8px}
+.swing-values b{color:var(--text)}
+.swing-values .high{color:var(--blue)} .swing-values .low{color:var(--amber)}
 .gloss{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:8px;margin-top:12px}
 .gloss div{background:var(--panel2);border-radius:10px;padding:8px 10px;font-size:13.5px}
 .gloss b{color:var(--text)}
@@ -215,6 +219,8 @@ function mgmt(){
   </tbody></table></div>`;
 }
 
+const pathColor=kind=>({up:'green',down:'red',pullback:'violet',sweep:'amber',win:'green',loss:'red'})[kind]||'muted';
+
 function chartAnnotation(key, plan, tf){
   const bias=b=>({up:'ขาขึ้น',down:'ขาลง',neutral:'เป็นกลาง'})[b]||'ยังไม่ชัด';
   const state=s=>({support:'หนุนทิศทาง',neutral:'เป็นกลาง',opposite:'สวนทาง'})[s]||'ยังไม่ชัด';
@@ -224,8 +230,13 @@ function chartAnnotation(key, plan, tf){
     const next=(w.steps||[]).find(step=>!step.ok);
     const d1=w.side==='short'?w.d1_short:w.d1_long;
     const heading=w.side_ok?`${w.symbol} · ${w.status}`:`${w.symbol} · รอทิศทางก่อนเข้า`;
-    const action=w.side_ok?(next?.detail||w.wait?.[0]?.text||w.status):'รอทิศทาง H4/D1 ให้ผ่านกฎก่อนประเมินจุดเข้า';
-    return `<div class="note-head">${esc(heading)} <span class="note-tf">${esc(tf)}</span></div><div class="note-meta">H4 ${bias(w.h4_bias)} · D1 ${state(d1)} · ผ่าน ${Number(w.progress)||0}/4 ขั้น</div><div class="note-next">${esc(short(action))}</div>`;
+    const paths=R.charts[key]?.wait_overlay?.[tf]?.scenario||[];
+    const neutralPaths=!w.side_ok&&paths.length;
+    const action=neutralPaths?'รอ H4 ยืนยันทิศทางก่อนหาโซนเข้า':next?.detail||w.wait?.[0]?.text||w.status;
+    const pathNotes=paths.map(p=>`<div class="note-path" style="--path-color:var(--${pathColor(p.kind)})"><b>${esc(p.label)}</b> ${esc(p.detail)}</div>`).join('');
+    const cand=w.candidate;
+    const candidate=tf==='H1'&&cand?`<div class="note-meta num">สัญญาณ ${esc(cand.setup)} ที่ไม่ผ่าน · Entry ${px(cand.entry,w.digits)} · SL ${px(cand.sl,w.digits)} · TP ${px(cand.tp,w.digits)}</div>`:'';
+    return `<div class="note-head">${esc(heading)} <span class="note-tf">${esc(tf)}</span></div><div class="note-meta">H4 ${bias(w.h4_bias)} · D1 ${state(d1)} · ผ่าน ${Number(w.progress)||0}/4 ขั้น</div><div class="note-next">${esc(short(action))}</div>${candidate}${pathNotes?`<div class="note-paths">${pathNotes}</div>`:''}`;
   }
   if(plan?.entry!=null){
     const sg=plan.signal||{}, d=plan.digits??5;
@@ -316,8 +327,14 @@ function limits(){
 
 
 // ---------- เฝ้าดูรายคู่ (ตอนยังไม่มีจุดเข้า) ----------
+function watchFrame(w){
+  return !w.side_ok && R.charts['watch:'+w.symbol]?.tfs?.H4?.length ? 'H4' : 'H1';
+}
+
 function watchCard(w, i){
-  const d=w.digits||5, P=v=>v==null?'-':Number(v).toFixed(d);
+  const d=w.digits??5, P=v=>v==null?'-':Number(v).toFixed(d);
+  const initial=watchFrame(w);
+  const tabs=['H1','H4','D1'].map(tf=>`<button type="button" class="tab${tf===initial?' on':''}" data-tf="${tf}" aria-pressed="${tf===initial}">${tf}</button>`).join('');
   const sideB = !w.side_ok?'<span class="badge b-gray">ทิศทางยังไม่ผ่านกฎ</span>': w.side==='long'?'<span class="badge b-green">รอฝั่ง Long</span>': w.side==='short'?'<span class="badge b-red">รอฝั่ง Short</span>':'<span class="badge b-gray">ยังไม่มีฝั่ง</span>';
   const stB = w.progress>=2?'b-blue': w.progress===1?'b-amber':'b-gray';
   const firstTodo = (w.steps||[]).findIndex(s=>!s.ok);
@@ -329,7 +346,7 @@ function watchCard(w, i){
   (w.zones||[]).filter(z=>z.kind!=='asia').forEach(z=>rows.push([`<span class="dot" style="background:${z.kind==='fvg'?'var(--blue)':'var(--violet)'}"></span>${esc(z.label)}`, `${P(z.bottom)} – ${P(z.top)}`]));
   if(w.trigger) rows.push(['<span class="dot" style="background:var(--blue)"></span>รอปิดทะลุ (BOS)', P(w.trigger.price)]);
   (w.levels||[]).filter(l=>l.kind==='sweep').forEach(l=>rows.push([`<span class="dot" style="background:var(--amber)"></span>${esc(l.name)}`, P(l.price)]));
-  (w.levels||[]).filter(l=>l.kind==='structure').forEach(l=>rows.push([esc(l.name), P(l.price)]));
+  if(!w.structure?.length) (w.levels||[]).filter(l=>l.kind==='structure').forEach(l=>rows.push([esc(l.name), P(l.price)]));
   if(w.invalidation) rows.push(['<span class="dot" style="background:var(--red)"></span>ไอเดียผิดถ้าหลุด', P(w.invalidation.price)]);
   if(w.target) rows.push(['<span class="dot" style="background:var(--green)"></span>เป้าหมายแรก', P(w.target.price)]);
   const cand = w.candidate ? `<div class="banner plan" style="margin-top:0">มีสัญญาณรูปแบบ ${esc(w.candidate.setup)} แต่ไม่ผ่าน: ${esc(w.candidate.fails.slice(0,3).join('; '))}</div>`:'';
@@ -338,15 +355,15 @@ function watchCard(w, i){
      <div class="small num">H1 ปิดล่าสุด <b>${P(w.price)}</b> · ${th(w.price_t+3600)} น.</div></div>
    <div class="plan-body">
     <div class="chartbox">
-      <div class="tabs"><button class="tab on" data-tf="H1">H1</button><button class="tab" data-tf="H4">H4</button><button class="tab" data-tf="D1">D1</button>
-        <div class="legend"><span><i style="border-color:var(--violet)"></i>โซนย่อ</span><span><i style="border-color:var(--amber);border-top-style:dotted"></i>รอกวาด</span><span><i style="border-color:var(--blue);border-top-style:dashed"></i>รอปิดทะลุ</span><span><i style="border-color:var(--red);border-top-style:dashed"></i>จุดผิด</span><span><i style="border-color:var(--green);border-top-style:dashed"></i>เป้าหมาย</span></div></div>
+      <div class="tabs">${tabs}<div class="legend" aria-live="polite"></div></div>
       <div class="chart" id="wchart-${i}" data-key="watch:${esc(w.symbol)}"><div class="empty small">กำลังโหลดกราฟ…</div></div>
-      <div class="chart-guide">คำอธิบายสั้นอยู่บนกราฟ · อ่านเงื่อนไขและระดับอ้างอิงด้านล่าง · เส้นประคือภาพที่รอซึ่งยังไม่เกิด</div>
+      ${Object.values(R.charts['watch:'+w.symbol]?.wait_overlay||{}).some(o=>o.scenario?.length)?'<div class="chart-guide">ลูกศรประแสดงเส้นทางตามเงื่อนไข เวลาตามแนวลูกศรใช้ประกอบภาพ</div>':''}
+      ${w.structure?.length?`<div class="chart-guide"><b>จุดอ้างอิงบน H4</b><div class="swing-values">${w.structure.map(p=>`<span><span class="${p.kind==='high'?'high':'low'}">${esc(p.label)}</span> <b class="num">${P(p.price)}</b> · ${th(p.t)} น.</span>`).join('')}</div></div>`:''}
     </div>
     <div class="plan-details">
       ${cand?`<div class="detail-wide">${cand}</div>`:''}
       <div class="detail-block"><h3>${w.side_ok?'แผนที่รอและเงื่อนไขก่อนเข้า':'เหตุผลที่ยังไม่เข้าและสิ่งที่ต้องรอ'}</h3><ul class="waitlist">${waits}</ul>
-      ${nar?`<ul class="reasons" style="margin-top:12px"><li><span class="tag infer">ข้อสันนิษฐาน</span>${esc(nar)}</li></ul>`:''}</div>
+      ${nar?`<ul class="reasons" style="margin-top:12px"><li><span class="tag fact">วิธีอ่านกราฟ</span>${esc(nar)}</li></ul>`:''}</div>
       <div class="detail-block"><h3>ระดับอ้างอิงและข่าวที่เกี่ยวข้อง</h3>
       ${rows.length?`<table class="lvtable"><tbody>${rows.map(r=>`<tr><td>${r[0]}</td><td class="num" style="text-align:right"><b>${r[1]}</b></td></tr>`).join('')}</tbody></table>`:'<div class="small">ทิศทางยังไม่ผ่านกฎ รอให้เงื่อนไขทิศทางครบก่อนกำหนดจุดเข้า SL และ TP</div>'}
       ${w.news_note?`<div class="small" style="margin-top:12px">📅 ${esc(w.news_note)}</div>`:''}</div>
@@ -360,43 +377,12 @@ function watchBlock(){
   const heading=focused?`วิเคราะห์รายตัว — ${esc(focused)}`:`กราฟและแผนที่รอ <span class="count">${W.length} สินทรัพย์</span>`;
   const nav=W.length>1?`<nav class="asset-nav" aria-label="เลือกกราฟสินทรัพย์">${W.map((w,i)=>`<a href="#watch-${i}">${esc(w.symbol)} <span class="small">${w.progress}/4</span></a>`).join('')}</nav>`:'';
   return `<section><h2>${heading}</h2>
-    <div class="small" style="margin-bottom:12px">กราฟทุกสินทรัพย์พร้อมเหตุผลและเงื่อนไขที่รอ คำอธิบายสั้นอยู่ในกราฟ รายละเอียดแผนอยู่ด้านล่าง เรียงจากตัวที่ใกล้จุดเข้าที่สุด</div>
+    <div class="small" style="margin-bottom:12px">เรียนรู้จากกราฟรอบนี้ · H4 ใช้ดูโครงสร้าง · H1 ใช้ดูจุดที่รอย่อ กวาด หรือปิดทะลุ · D1 ใช้ดูบริบท</div>
     ${nav}${W.map((w,i)=>watchCard(w,i)).join('<div style="height:18px"></div>')}</section>`;
 }
 
-function eduBlock(open){
-  const svgA = `<svg viewBox="0 0 600 300" role="img" aria-label="แผนภาพรูปแบบ A ย่อตามเทรนด์">
-   <rect x="250" y="150" width="340" height="90" fill="var(--violet-a)" stroke="var(--violet)" stroke-dasharray="4 3"/>
-   <text x="470" y="232" fill="var(--violet)" font-size="12">โซนย่อ (ครึ่งล่างของขา)</text>
-   <line x1="20" y1="240" x2="590" y2="240" stroke="var(--red)" stroke-dasharray="6 4"/><text x="24" y="256" fill="var(--red)" font-size="12">ต้นขา H4 = จุดไอเดียผิด</text>
-   <line x1="200" y1="60" x2="590" y2="60" stroke="var(--green)" stroke-dasharray="6 4"/><text x="470" y="52" fill="var(--green)" font-size="12">ยอดขา = เป้าหมาย (TP)</text>
-   <line x1="300" y1="100" x2="440" y2="100" stroke="var(--blue)" stroke-dasharray="5 3" stroke-width="2"/><text x="446" y="104" fill="var(--blue)" font-size="12">Swing High H1 ระหว่างย่อ</text>
-   <rect x="400" y="112" width="30" height="22" fill="var(--blue-a)" stroke="var(--blue)"/><text x="436" y="128" fill="var(--blue)" font-size="12">FVG → วาง Limit</text>
-   <line x1="320" y1="186" x2="560" y2="186" stroke="var(--red)" stroke-width="1.5"/><text x="470" y="200" fill="var(--red)" font-size="12">SL ใต้จุดย่อสุด</text>
-   <polyline fill="none" stroke="var(--text)" stroke-width="2.2" points="30,240 80,195 105,212 165,120 195,138 240,60 275,112 300,100 330,150 350,140 368,176 385,150 400,140 425,88 440,84"/>
-   <polyline fill="none" stroke="var(--green)" stroke-width="2" stroke-dasharray="7 5" points="440,84 460,124 560,62"/>
-   <g font-size="13" font-weight="700" fill="var(--amber)"><text x="120" y="110">①</text><text x="350" y="200">②</text><text x="430" y="76">③</text><text x="463" y="146">④</text><text x="555" y="80">⑤</text></g>
-  </svg>`;
-  const svgB = `<svg viewBox="0 0 600 300" role="img" aria-label="แผนภาพรูปแบบ B กวาดสภาพคล่อง">
-   <rect x="30" y="120" width="200" height="50" fill="var(--amber-a)" stroke="var(--amber)" stroke-dasharray="4 3"/>
-   <text x="36" y="114" fill="var(--amber)" font-size="12">กรอบเอเชีย (High/Low)</text>
-   <line x1="230" y1="20" x2="230" y2="280" stroke="var(--muted)" stroke-dasharray="5 4"/><text x="236" y="34" fill="var(--muted)" font-size="12">ลอนดอนเปิด</text>
-   <line x1="160" y1="132" x2="380" y2="132" stroke="var(--blue)" stroke-dasharray="5 3" stroke-width="2"/><text x="386" y="146" fill="var(--blue)" font-size="12">Swing High ก่อนกวาด</text>
-   <line x1="30" y1="170" x2="590" y2="170" stroke="var(--amber)" stroke-dasharray="2 4"/><text x="470" y="164" fill="var(--amber)" font-size="12">Low กรอบเอเชีย</text>
-   <line x1="240" y1="214" x2="560" y2="214" stroke="var(--red)" stroke-width="1.5"/><text x="470" y="230" fill="var(--red)" font-size="12">SL ใต้จุดกวาด</text>
-   <rect x="330" y="140" width="28" height="18" fill="var(--blue-a)" stroke="var(--blue)"/><text x="300" y="196" fill="var(--blue)" font-size="12">FVG → วาง Limit</text>
-   <line x1="400" y1="80" x2="590" y2="80" stroke="var(--green)" stroke-dasharray="6 4"/><text x="470" y="72" fill="var(--green)" font-size="12">ระดับถัดไป = TP</text>
-   <polyline fill="none" stroke="var(--text)" stroke-width="2.2" points="40,150 70,128 95,160 125,140 160,132 190,165 220,150 245,168 262,205 278,160 300,150 320,140 345,120 375,110"/>
-   <polyline fill="none" stroke="var(--green)" stroke-width="2" stroke-dasharray="7 5" points="375,110 395,150 560,82"/>
-   <g font-size="13" font-weight="700" fill="var(--amber)"><text x="110" y="196">①</text><text x="250" y="232">②</text><text x="282" y="196">③</text><text x="340" y="106">④</text><text x="398" y="176">⑤</text></g>
-  </svg>`;
-  return `<section class="edu"><details ${open?'open':''}><summary>เรียนรู้: ระบบรออะไร — อ่านกราฟแบบแกะรอยสภาพคล่อง</summary>
-   <div class="grid g2" style="margin-top:12px">
-    <div><h3 style="margin:0 0 8px">รูปแบบ A · ย่อตามเทรนด์ (ตัวอย่าง Long)</h3>${svgA}
-      <ol class="small" style="padding-left:18px"><li>H4 ทำ High และ Low สูงขึ้น = ขาขึ้น</li><li>รอราคาย่อลงครึ่งล่างของขา (ถูก) หรือแตะ FVG H4</li><li>รอแท่ง H1 แรงปิดทะลุ Swing High ที่เกิดระหว่างย่อ (BOS) = ผู้ซื้อกลับมา</li><li>วาง Buy Limit ที่กึ่งกลาง FVG ที่แท่งแรงทิ้งไว้ รอราคาย่อกลับมา</li><li>เป้าหมายคือยอดขาเดิม · ถ้าหลุดต้นขา ไอเดียผิด</li></ol></div>
-    <div><h3 style="margin:0 0 8px">รูปแบบ B · กวาดสภาพคล่อง (ตัวอย่าง Long)</h3>${svgB}
-      <ol class="small" style="padding-left:18px"><li>ช่วงเอเชีย ราคาแกว่งในกรอบ คนวาง Stop ไว้ใต้ Low</li><li>ลอนดอน/นิวยอร์กเปิด ราคาทะลุ Low (กวาด Stop)</li><li>แท่งปิดกลับเข้ากรอบภายใน 2 แท่ง = ทะลุไม่สำเร็จ</li><li>แท่งแรงปิดทะลุ Swing High ก่อนกวาด (BOS)</li><li>วาง Limit ที่ FVG · SL ใต้จุดกวาด · TP ที่ระดับถัดไป</li></ol></div>
-   </div>
+function glossary(){
+  return `<details><summary>ศัพท์ที่ใช้บนกราฟ</summary>
    <div class="gloss">
     <div><b>Swing High/Low</b> — จุดสูง/ต่ำกว่า 2 แท่งซ้ายและ 2 แท่งขวา ใช้บอกโครงสร้าง</div>
     <div><b>BOS (ปิดทะลุโครงสร้าง)</b> — แท่งปิด (ไม่ใช่แค่ไส้) ทะลุ Swing ล่าสุด แปลว่าแรงเปลี่ยน</div>
@@ -407,8 +393,7 @@ function eduBlock(open){
     <div><b>PDH/PDL · PWH/PWL</b> — High/Low ของเมื่อวาน และของสัปดาห์ก่อน (ที่สะสม Stop)</div>
     <div><b>ATR</b> — ระยะแกว่งเฉลี่ยต่อแท่ง ใช้วัดว่าเคลื่อนที่ "แรง" หรือ "ไกล" แค่ไหน</div>
    </div>
-   <div class="small" style="margin-top:8px">ทั้งหมดนี้เป็นการอ่านร่องรอยในราคา ไม่ได้เห็นคำสั่งจริงของสถาบัน และยังไม่ผ่าน Backtest</div>
-  </details></section>`;
+  </details>`;
 }
 
 // ---------- render page ----------
@@ -419,7 +404,7 @@ $('#app').innerHTML = hero() +
   `<section><h2>ไม้ที่เปิดอยู่และ Pending <span class="count">${(R.management||[]).length} รายการ</span></h2>${mgmt()}</section>` +
   `<section><h2>แผนที่เลือก <span class="count">${plans.length} แผน</span></h2>${plans.length? plans.map((p,i)=>planCard(p,i)).join('<div style="height:12px"></div>') :
      '<div class="card empty">รอบนี้ยังไม่มีจุดเข้าที่ผ่านทุกกฎ — ดูส่วน “รอจุดไหน” ด้านล่างว่าแต่ละคู่กำลังรออะไร</div>'}</section>` +
-  execBlock() + watchBlock() + eduBlock(!plans.length) +
+  execBlock() + watchBlock() + glossary() +
   `<section><h2>สแกน ${R.scan.length} สินทรัพย์</h2>${scanTable()}</section><section>${macroBlock()}${limits()}</section>`;
 $('#foot').textContent = 'สร้างอัตโนมัติจากข้อมูล MT5 โดย mt5kit · ตัวเลขทั้งหมดมาจากโค้ด ไม่ได้พิมพ์โดยโมเดล';
 document.querySelectorAll('[data-copy]').forEach(b=>b.onclick=()=>{ navigator.clipboard?.writeText(b.dataset.copy).then(()=>{b.textContent='คัดลอกแล้ว ✓'; setTimeout(()=>b.textContent=b.dataset.copy,1600);}); });
@@ -453,13 +438,13 @@ function drawOverlay(sc, src){
   const W=sc.bitmapSize.width, H=sc.bitmapSize.height;
   const fit=(text,width)=>{let s=String(text);if(ctx.measureText(s).width<=width)return s;while(s.length && ctx.measureText(s+'…').width>width)s=s.slice(0,-1);return s+'…';};
   ctx.save(); ctx.font=`${12*vr}px "Noto Sans Thai", system-ui, sans-serif`;
-  const col={fvg:[css('--blue-a'),css('--blue')], zone:[css('--violet-a'),css('--violet')], risk:[css('--red-a'),'transparent'], reward:[css('--green-a'),'transparent'], asia:[css('--amber-a'),css('--amber')]};
+  const col={fvg:[css('--blue-a'),css('--blue')], zone:[css('--violet-a'),css('--violet')], risk:[css('--red-a'),'transparent'], reward:[css('--green-a'),'transparent'], asia:[css('--amber-a'),css('--amber')], range:[css('--grid'),'transparent']};
   (st.boxes||[]).forEach(b=>{ const x1=x(b.t1), x2=x(b.t2), y1=y(b.top), y2=y(b.bottom); if([x1,x2,y1,y2].some(v=>v==null)) return;
     const c=col[b.kind]||col.zone; ctx.fillStyle=c[0]; ctx.fillRect(Math.min(x1,x2), Math.min(y1,y2), Math.abs(x2-x1), Math.abs(y2-y1));
     if(c[1]!=='transparent'){ ctx.strokeStyle=c[1]; ctx.lineWidth=1*hr; ctx.setLineDash([4*hr,3*hr]); ctx.strokeRect(Math.min(x1,x2), Math.min(y1,y2), Math.abs(x2-x1), Math.abs(y2-y1)); ctx.setLineDash([]); }
-    if(b.label && c[1]!=='transparent'){ ctx.fillStyle=c[1]; const yy = b.kind==='asia' ? Math.max(y1,y2)+14*vr : Math.min(y1,y2)-5*vr; const bx=Math.max(4*hr,Math.min(W-100*hr,Math.min(x1,x2)+4*hr)); ctx.fillText(fit(b.label,Math.max(20*hr,W-bx-6*hr)),bx,Math.max(14*vr,Math.min(H-6*vr,yy))); } });
+    if(b.label && c[1]!=='transparent'){ ctx.fillStyle=c[1]; const yy = b.kind==='asia' ? Math.max(y1,y2)+14*vr : Math.min(y1,y2)-5*vr; const bx=Math.max(4*hr,Math.min(W-100*hr,Math.min(x1,x2)+4*hr)); ctx.fillText(fit(`${b.label} ${px(b.bottom,st.digits)}–${px(b.top,st.digits)}`,Math.max(20*hr,W-bx-6*hr)),bx,Math.max(14*vr,Math.min(H-6*vr,yy))); } });
   const USED=[];
-  const LK={trigger:['--blue',[6,4],2], sweep:['--amber',[2,4],1.5], invalid:['--red',[6,4],1.5], target:['--green',[6,4],1.5], structure:['--muted',[3,3],1.2]};
+  const LK={trigger:['--blue',[6,4],2], sweep:['--amber',[2,4],1.5], invalid:['--red',[6,4],1.5], target:['--green',[6,4],1.5], structure:['--muted',[3,3],1.2], up:['--green',[2,4],1.2], down:['--red',[2,4],1.2]};
   (st.levels||[]).forEach(l=>{ const yy=y(l.price); if(yy==null||yy<0||yy>H) return; const k=LK[l.kind];
     if(!k){ ctx.strokeStyle=css('--muted'); ctx.globalAlpha=.55; ctx.lineWidth=1*hr; ctx.setLineDash([2*hr,4*hr]);
       ctx.beginPath(); ctx.moveTo(0,yy); ctx.lineTo(W,yy); ctx.stroke(); ctx.setLineDash([]); ctx.globalAlpha=.9; ctx.fillStyle=css('--muted'); ctx.fillText(fit(`${l.name} ${px(l.price,st.digits)}`,W*.55),6*hr,Math.max(14*vr,yy-4*vr)); ctx.globalAlpha=1; return; }
@@ -480,32 +465,58 @@ function drawOverlay(sc, src){
   if(st.bos){ const x1=x(st.bos.t1), x2=x(st.bos.t2), yy=y(st.bos.price); if(x1!=null&&x2!=null&&yy!=null){ ctx.strokeStyle=css('--text'); ctx.lineWidth=1.5*hr; ctx.beginPath(); ctx.moveTo(x1,yy); ctx.lineTo(x2,yy); ctx.stroke(); ctx.fillStyle=css('--text'); ctx.fillText('BOS', x1, yy-5*vr);} }
   (st.vlines||[]).forEach(v=>{ const xx=x(v.t); if(xx==null||xx<0||xx>W) return; const c=v.kind==='news1'?css('--red'):v.kind==='news2'?css('--amber'):css('--muted');
     ctx.strokeStyle=c; ctx.lineWidth=1*hr; ctx.setLineDash([5*hr,4*hr]); ctx.beginPath(); ctx.moveTo(xx,0); ctx.lineTo(xx,H); ctx.stroke(); ctx.setLineDash([]);
-    ctx.fillStyle=c; ctx.save(); ctx.translate(xx+4*hr, 8*vr); ctx.fillText(v.label, 0, 8*vr); ctx.restore(); });
+    ctx.fillStyle=c; const label=fit(v.label,W*.65), width=ctx.measureText(label).width;
+    ctx.fillText(label, Math.max(4*hr,Math.min(xx+4*hr,W-width-4*hr)), (v.kind==='expiry'?31:16)*vr); });
   (st.scenario||[]).forEach(p=>{ const pts=p.pts.map(q=>[x(q[0]),y(q[1])]); if(pts.some(q=>q[0]==null||q[1]==null)) return;
-    const c=p.kind==='win'?css('--green'):p.kind==='watch'?css('--violet'):css('--red'); ctx.strokeStyle=c; ctx.globalAlpha=.85; ctx.lineWidth=2*hr; ctx.setLineDash([7*hr,5*hr]);
+    const c=css('--'+pathColor(p.kind)); ctx.strokeStyle=c; ctx.globalAlpha=.9; ctx.lineWidth=2*hr; ctx.setLineDash([7*hr,5*hr]);
     ctx.beginPath(); pts.forEach((q,i)=> i?ctx.lineTo(q[0],q[1]):ctx.moveTo(q[0],q[1])); ctx.stroke(); ctx.setLineDash([]);
     const [a,b]=[pts[pts.length-2],pts[pts.length-1]]; const ang=Math.atan2(b[1]-a[1],b[0]-a[0]), L=9*hr;
     ctx.fillStyle=c; ctx.beginPath(); ctx.moveTo(b[0],b[1]); ctx.lineTo(b[0]-L*Math.cos(ang-0.45), b[1]-L*Math.sin(ang-0.45)); ctx.lineTo(b[0]-L*Math.cos(ang+0.45), b[1]-L*Math.sin(ang+0.45)); ctx.closePath(); ctx.fill();
-    ctx.globalAlpha=1; ctx.font=`600 ${12*vr}px "Noto Sans Thai", system-ui`; ctx.fillText(p.label, b[0]-(p.kind==='watch'?110:60)*hr, b[1]+(p.kind==='loss'?16:-8)*vr); ctx.font=`${12*vr}px "Noto Sans Thai", system-ui`; });
+    ctx.globalAlpha=1; ctx.font=`600 ${12*vr}px "Noto Sans Thai", system-ui`;
+    if(b[0]>=0&&b[0]<=W&&b[1]>=0&&b[1]<=H){
+      const label=fit(p.label,W*.5), width=ctx.measureText(label).width;
+      const left=Math.max(4*hr,Math.min(W-width-9*hr,b[0]-width-5*hr));
+      const top=Math.max(4*vr,Math.min(H-19*vr,b[1]+(b[1]>=a[1]?5:-21)*vr));
+      ctx.fillStyle=css('--panel'); ctx.fillRect(left,top,width+8*hr,17*vr);
+      ctx.fillStyle=c; ctx.fillText(label,left+4*hr,top+12*vr);
+    }
+    ctx.font=`${12*vr}px "Noto Sans Thai", system-ui`; });
   ctx.restore();
 }
 
 function makeChart(el, key, plan, tf){
   const C=R.charts[key]; const raw=C?.tfs?.[tf]||[]; if(!raw.length){el.innerHTML='<div class="empty">ไม่มีแท่งเทียนของกรอบเวลานี้</div>';return null;} const step=TF_SEC[tf];
+  const watch=(R.watch||[]).find(w=>'watch:'+w.symbol===key);
+  const overlay=C.wait_overlay?.[tf]||{};
+  const scenario=watch?overlay.scenario||[]:C.scenario||[];
   const data=raw.map(r=>({time:r[0]+TZ_SHIFT,open:r[1],high:r[2],low:r[3],close:r[4]}));
   const lastT=raw.length? raw[raw.length-1][0] : 0;
-  let endT=lastT+step*6; (C.scenario||[]).forEach(p=>p.pts.forEach(q=>endT=Math.max(endT,q[0]))); (C.vlines||[]).forEach(v=>endT=Math.max(endT,v.t));
+  let endT=lastT+step*6; scenario.forEach(p=>p.pts.forEach(q=>endT=Math.max(endT,q[0]))); (C.vlines||[]).forEach(v=>endT=Math.max(endT,v.t));
   endT=Math.min(endT+step*3, lastT+step*(tf==='H1'?110:tf==='H4'?40:12));
   for(let t=lastT+step;t<=endT;t+=step) data.push({time:t+TZ_SHIFT});
   const theme=()=>({layout:{background:{type:'solid',color:css('--panel')},textColor:css('--muted'),fontFamily:'"Noto Sans Thai", system-ui'},
     grid:{vertLines:{color:css('--grid')},horzLines:{color:css('--grid')}}, rightPriceScale:{borderColor:css('--line'),scaleMargins:{top:el.clientWidth<600?.35:.25,bottom:.12}}, timeScale:{borderColor:css('--line'),timeVisible:tf!=='D1',secondsVisible:false,rightOffset:2}});
   const chart=LightweightCharts.createChart(el,{autoSize:true,crosshair:{mode:0},localization:{locale:'th-TH'},...theme()});
-  const series=chart.addCandlestickSeries({priceLineColor:css('--muted'),priceLineStyle:3,upColor:css('--up'),downColor:css('--down'),borderVisible:false,wickUpColor:css('--up'),wickDownColor:css('--down'),priceFormat:{type:'price',precision:plan?.digits??5,minMove:Math.pow(10,-(plan?.digits??5))}});
+  const scenePrices=[...(overlay.levels||[]).map(l=>l.price),...scenario.flatMap(p=>p.pts.map(q=>q[1]))];
+  const series=chart.addCandlestickSeries({priceLineColor:css('--muted'),priceLineStyle:3,upColor:css('--up'),downColor:css('--down'),borderVisible:false,wickUpColor:css('--up'),wickDownColor:css('--down'),priceFormat:{type:'price',precision:plan?.digits??5,minMove:Math.pow(10,-(plan?.digits??5))},
+    autoscaleInfoProvider:original=>{
+      const info=original();
+      if(!info?.priceRange||!scenePrices.length) return info;
+      const {minValue,maxValue}=info.priceRange;
+      return {...info,priceRange:{minValue:Math.min(minValue,...scenePrices),maxValue:Math.max(maxValue,...scenePrices)}};
+    }});
   series.setData(data);
   const times=data.map(d=>d.time);
-  const st={chart,series,times,step,digits:plan?.digits??5,boxes:[],levels:C.levels||[],vlines:[],scenario:C.scenario||[],bos:tf==='H1'?C.bos_level:null};
-  (C.boxes||[]).forEach(b=>st.boxes.push(b)); if(C.asia && tf==='H1') st.boxes.push({t1:C.asia.t_start,t2:C.asia.t_end,top:C.asia.top,bottom:C.asia.bottom,kind:'asia',label:'กรอบเอเชีย'});
-  (C.vlines||[]).forEach(v=>st.vlines.push(v)); (C.news||[]).filter(n=>n.tier===1||tf==='H1').forEach(n=>st.vlines.push({t:n.t,kind:n.tier===1?'news1':'news2',label:`${n.ccy} ${n.name}`.slice(0,26)}));
+  const levels=[...(overlay.levels||[]),...(C.levels||[]).filter(l=>!watch || (l.kind==='structure'?tf==='H4'&&!watch.structure?.length:tf==='H1'))];
+  const boxes=[...(overlay.boxes||[]),...(C.boxes||[]).filter(b=>!watch || tf==='H1' || (tf==='H4' && (b.kind==='zone'||b.kind==='fvg')))];
+  const st={chart,series,times,step,digits:plan?.digits??5,boxes,levels,vlines:[],scenario,bos:tf==='H1'?C.bos_level:null};
+  if(C.asia && tf==='H1') st.boxes.push({t1:C.asia.t_start,t2:C.asia.t_end,top:C.asia.top,bottom:C.asia.bottom,kind:'asia',label:'กรอบเอเชีย'});
+  (C.vlines||[]).forEach(v=>st.vlines.push(v));
+  if(tf==='H1'){
+    const next=(C.news||[]).filter(n=>n.t>=R.generated_at&&n.tier===1).sort((a,b)=>a.t-b.t);
+    const n=next.find(e=>e.t===next[0]?.t&&e.name==='CPI')||next[0];
+    if(n) st.vlines.push({t:n.t,kind:'news1',label:`${n.ccy} ${n.name} · ${th(n.t,false)}`});
+  }
   st.lastT=lastT;
   series.attachPrimitive(new Overlay(()=>st));
   if(plan && plan.entry!=null){
@@ -519,16 +530,26 @@ function makeChart(el, key, plan, tf){
   }
   const circ=['','①','②','③','④'];
   const snap=t=>{ let best=null; for(const r of raw){ if(r[0]<=t) best=r[0]; else break; } return best; };
-  const mk=(C.markers||[]).map(m=>({t:snap(m.t),m})).filter(o=>o.t!=null).sort((a,b)=>a.t-b.t);
-  series.setMarkers(mk.map(({t,m})=>({time:t+TZ_SHIFT,position:m.pos==='below'?'belowBar':'aboveBar',color:css('--amber'),shape:'circle',text:`${circ[m.n]||''} ${m.text}`})));
+  const structure=tf==='H4'?watch?.structure||[]:[];
+  const marks=watch?(tf==='H1'?C.markers||[]:[]):C.markers||[];
+  const candleTimes=new Set(raw.map(r=>r[0]));
+  const mk=marks.map(m=>({t:watch?(candleTimes.has(m.t)?m.t:null):snap(m.t),m})).filter(o=>o.t!=null);
+  structure.filter(p=>candleTimes.has(p.t)).forEach(p=>mk.push({t:p.t,m:{
+    pos:p.kind==='high'?'above':'below', color:p.kind==='high'?'--blue':'--amber', text:p.label,
+    tip:`${px(p.price,st.digits)} · แท่ง H4 เปิด ${th(p.t)} น.`,
+  }}));
+  mk.sort((a,b)=>a.t-b.t);
+  series.setMarkers(mk.map(({t,m})=>({time:t+TZ_SHIFT,position:m.pos==='below'?'belowBar':'aboveBar',color:css(m.color||'--amber'),shape:'circle',
+    text:m.color&&el.clientWidth<600?'':`${circ[m.n]?circ[m.n]+' ':''}${m.text}`})));
   const tip=el.querySelector('.tip');
   chart.subscribeCrosshairMove(param=>{ if(!param.time||!param.point){tip.style.display='none';return;}
-    const hit=mk.find(o=>o.t+TZ_SHIFT===param.time); if(!hit){tip.style.display='none';return;}
-    tip.innerHTML=`<b>${circ[hit.m.n]} ${esc(hit.m.text)}</b><br>${esc(hit.m.tip||'')}`; tip.style.display='block';
+    const hits=mk.filter(o=>o.t+TZ_SHIFT===param.time); if(!hits.length){tip.style.display='none';return;}
+    tip.innerHTML=hits.map(({m})=>`<b>${circ[m.n]||''} ${esc(m.text)}</b><br>${esc(m.tip||'')}`).join('<br>'); tip.style.display='block';
     const left=Math.min(param.point.x+12, el.clientWidth-270); tip.style.left=Math.max(0,left)+'px'; tip.style.top=Math.max(0,param.point.y-60)+'px'; });
-  const n=raw.length, vis=tf==='H1'?60:tf==='H4'?60:80;
-  let fut=6; (C.scenario||[]).forEach(p=>p.pts.forEach(q=>fut=Math.max(fut, Math.ceil((q[0]-lastT)/step)+3)));
-  const applyRange=()=>chart.timeScale().setVisibleLogicalRange({from:Math.max(0,n-vis), to:Math.min(data.length-1, n-1+fut)});
+  const n=raw.length, vis=structure.length?36:tf==='D1'?80:watch&&scenario.length?42:60;
+  let fut=6; scenario.forEach(p=>p.pts.forEach(q=>fut=Math.max(fut, Math.ceil((q[0]-lastT)/step)+3)));
+  const markStart=structure.length&&mk.length?raw.findIndex(r=>r[0]===mk[0].t)-4:n-vis;
+  const applyRange=()=>chart.timeScale().setVisibleLogicalRange({from:Math.max(0,Math.min(n-vis,markStart)), to:Math.min(data.length-1, n-1+fut)});
   applyRange(); requestAnimationFrame(applyRange); setTimeout(applyRange,120); el.__chart=chart;
   const obj={chart,retheme:()=>{chart.applyOptions(theme()); series.applyOptions({upColor:css('--up'),downColor:css('--down'),wickUpColor:css('--up'),wickDownColor:css('--down')});}};
   CHARTS.push(obj); return obj;
@@ -538,14 +559,30 @@ function mountBox(box, key, planLike){
   if(!box || box.dataset.mounted) return; box.dataset.mounted='1'; box.innerHTML='';
   const holders={}; const note=document.createElement('div');
   const watch=(R.watch||[]).find(w=>'watch:'+w.symbol===key);
+  const legend=watch && box.parentElement.querySelector('.legend');
   note.className='chart-note'+(watch && !watch.side_ok?' blocked':'');box.appendChild(note);
   const show=tf=>{ Object.values(holders).forEach(h=>h.el.style.display='none');
     note.innerHTML=chartAnnotation(key,planLike,tf);note.style.display=note.innerHTML?'block':'none';
+    if(legend){
+      const chart=R.charts[key];
+      const items=tf==='H4'&&watch.structure?.length?[['blue','ยอด H4'],['amber','ฐาน H4']]:[];
+      if(chart?.wait_overlay?.[tf]?.boxes?.length) items.push(['muted','กรอบ Swing H4']);
+      if(chart?.wait_overlay?.[tf]?.scenario?.length) items.push(['muted','เส้นประตามเงื่อนไข',true]);
+      if(tf!=='D1'&&chart?.boxes?.some(b=>b.kind==='zone')) items.push(['violet','โซนย่อ/ดีด']);
+      if(tf!=='D1'&&chart?.boxes?.some(b=>b.kind==='fvg')) items.push(['blue','FVG']);
+      if(tf==='H1'&&chart?.levels?.some(l=>l.kind==='sweep')) items.push(['amber','ระดับรอกวาด']);
+      if(tf==='H1'&&chart?.levels?.some(l=>l.kind==='trigger')) items.push(['blue','ระดับรอปิดทะลุ']);
+      legend.innerHTML=items.map(([color,label,dashed])=>`<span><i style="border-color:var(--${color})${dashed?';border-top-style:dashed':''}"></i>${label}</span>`).join('');
+    }
     if(!holders[tf]){ const el=document.createElement('div'); el.style.cssText='position:absolute;inset:0'; const t=document.createElement('div'); t.className='tip'; el.appendChild(t); box.appendChild(el);
       holders[tf]={el}; holders[tf].c=makeChart(el,key,planLike,tf); }
     holders[tf].el.style.display='block'; };
-  show('H1');
-  box.parentElement.querySelectorAll('.tab').forEach(b=>b.onclick=()=>{ box.parentElement.querySelectorAll('.tab').forEach(x=>x.classList.toggle('on',x===b)); show(b.dataset.tf); });
+  show(watch?watchFrame(watch):'H1');
+  const tabs=box.parentElement.querySelectorAll('.tab');
+  tabs.forEach(b=>b.onclick=()=>{ tabs.forEach(x=>{
+    x.classList.toggle('on',x===b);
+    x.setAttribute('aria-pressed',String(x===b));
+  }); show(b.dataset.tf); });
 }
 plans.forEach((p,i)=>mountBox(document.getElementById('chart-'+i), p._chart_key, p));
 const WACT=R.watch||[];

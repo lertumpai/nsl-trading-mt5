@@ -14,6 +14,13 @@ def _f(v, d):
     return None if v is None else f"{v:.{d}f}"
 
 
+def structure_points(highs: list[st.Swing], lows: list[st.Swing]) -> list[dict]:
+    """ตำแหน่งแท่ง H4 ที่ใช้ตัดสินทิศทาง"""
+    return [{"t": s.t, "price": s.price, "kind": s.kind,
+             "label": ("ยอด" if s.kind == "high" else "ฐาน") + ("ล่าสุด" if i == len(group) - 1 else "ก่อนหน้า")}
+            for group in (highs, lows) for i, s in enumerate(group)]
+
+
 def _next_session_text(now: float, cfg: dict, tz: str) -> str:
     """เวลาเริ่มของหน้าต่างลอนดอน/นิวยอร์กที่ยังไม่จบ (เวลาไทย)"""
     s = cfg["sessions"]
@@ -60,6 +67,7 @@ def watch_for(ctx: Context, now: float, cfg: dict, events: list, macro_pair: dic
         out["news_note"] = f"ข่าว Tier 1 ถัดไป: {nxt[1].currency} {nxt[1].name} {fmt_local(nxt[1].t, tz)} น. (งด Pending ตั้งแต่ {fmt_local(nxt[0], tz)} น.)"
     sw_h = st.confirmed(ctx.h4_sw, h4i, "high")[-2:]
     sw_l = st.confirmed(ctx.h4_sw, h4i, "low")[-2:]
+    out["structure"] = structure_points(sw_h, sw_l)
     if h4b == "neutral" or not side_ok:
         for s in sw_h:
             out["levels"].append({"name": "Swing High H4", "price": s.price, "kind": "structure"})
@@ -104,6 +112,7 @@ def watch_for(ctx: Context, now: float, cfg: dict, events: list, macro_pair: dic
             seg = h1[idx_ext + 1:]
             pb_ext = (min(b.l for b in seg) if up else max(b.h for b in seg)) if seg else px
             broken = (pb_ext <= origin) if up else (pb_ext >= origin)
+            out["leg_broken"] = broken
             top, bot = (half, origin) if up else (origin, half)
             out["zones"].append({"kind": "zone", "label": "โซนย่อ (Discount)" if up else "โซนดีด (Premium)",
                                  "top": top, "bottom": bot, "t1": h1[idx_ext].t, "t2": None})
@@ -142,6 +151,7 @@ def watch_for(ctx: Context, now: float, cfg: dict, events: list, macro_pair: dic
                 c = [w for w in st.confirmed(ctx.h1_sw, len(h1) - 1, kind) if w.idx > idx_ext]
                 if c:
                     trigger = c[-1].price
+                    out["trigger_t"] = c[-1].t
                 if not seg:
                     zone_text += " — ตอนนี้ราคาเพิ่งทำจุดสุดขาใหม่ ยังไม่เริ่มย่อ"
     # ---------- รูปแบบ B: ระดับสภาพคล่องที่รอให้ถูกกวาด ----------
@@ -171,8 +181,9 @@ def watch_for(ctx: Context, now: float, cfg: dict, events: list, macro_pair: dic
     if trigger is not None:
         out["trigger"] = {"price": trigger, "text": f"รอแท่ง H1 แรง (รวมกัน ≥ {cfg['displacement']['min_move_atr']}×ATR) ปิด{'เหนือ' if up else 'ใต้'} {F(trigger)} ในช่วงลอนดอน/นิวยอร์ก"}
         out["levels"].append({"name": "รอปิดทะลุตรงนี้ (BOS)", "price": trigger, "kind": "trigger"})
-    trig_txt = out["trigger"]["text"] if out["trigger"] else \
-        f"เมื่อราคาเข้าโซนแล้ว ต้องรอให้เกิด Swing {'High' if up else 'Low'} H1 ระหว่างย่อก่อน แล้วรอแท่งแรงปิดทะลุ Swing นั้น"
+    trig_txt = ("เมื่อกวาดและปิดกลับแล้ว รอแท่ง H1 แรงปิดทะลุ Swing ก่อนกวาด" if not allow_a or leg_broken
+                else out["trigger"]["text"] if out["trigger"]
+                else f"เมื่อราคาเข้าโซนแล้ว รอ Swing {'High' if up else 'Low'} H1 ระหว่างย่อ แล้วรอแท่งแรงปิดทะลุ Swing นั้น")
     out["steps"].append({"n": 3, "label": "แท่งแรง + ปิดทะลุโครงสร้าง (BOS)", "ok": False, "detail": trig_txt})
     out["steps"].append({"n": 4, "label": "FVG + R:R ≥ 1.5 → วาง Pending", "ok": False,
                          "detail": "หลัง BOS จะวาง Limit ที่กึ่งกลาง FVG H1 SL หลังจุดต่ำสุด/สูงสุดของการย่อ TP ที่ระดับใกล้สุด"})
@@ -186,9 +197,10 @@ def watch_for(ctx: Context, now: float, cfg: dict, events: list, macro_pair: dic
     out["wait"] = []
     if zone_text:
         out["wait"].append({"label": "รูปแบบ A · ย่อตามเทรนด์", "text": zone_text})
-    if sweep_text:
-        out["wait"].append({"label": "รูปแบบ B · กวาดสภาพคล่อง", "text": sweep_text})
-    out["wait"].append({"label": "ขั้นถัดไป", "text": trig_txt})
+    out["wait"].append({"label": "รูปแบบ B · กวาดสภาพคล่อง",
+                        "text": sweep_text or "ยังไม่มีระดับรอกวาดใกล้ราคาที่ระบบเลือกมาแสดง"})
+    out["wait"].append({"label": "หลังเข้าโซนหรือกวาด", "text":
+                        trig_txt + (" · รูปแบบ B ใช้ Swing ก่อนกวาด" if allow_a and not leg_broken else "")})
     if out["invalidation"]:
         out["wait"].append({"label": "ไอเดียผิดเมื่อ", "text": out["invalidation"]["text"]})
     macro = (macro_pair or {}).get(side, "neutral")
@@ -199,23 +211,6 @@ def watch_for(ctx: Context, now: float, cfg: dict, events: list, macro_pair: dic
     out["status"] = {0: "รอทิศทาง", 1: "รอราคาเข้าโซน", 2: "รอสัญญาณ BOS", 3: "มีสัญญาณแต่ไม่ผ่านกฎ", 4: "พร้อม"}[out["progress"]]
     if out["progress"] == 1 and (leg_broken or not allow_a):
         out["status"] = "รอกวาดสภาพคล่อง / โครงสร้างใหม่"
-    # ---------- ภาพที่รอ (ฉากทัศน์ ไม่ใช่การทำนาย) ----------
-    t0 = last.t + H1
-    pts = [[t0, px]]
-    zone_px = None
-    if out["zones"] and out["zones"][0]["kind"] == "zone" and not zone_hit:
-        z = out["zones"][0]
-        zone_px = z["top"] - 0.35 * (z["top"] - z["bottom"]) if up else z["bottom"] + 0.35 * (z["top"] - z["bottom"])
-    elif sweep_targets:
-        zone_px = sweep_targets[0][1] - (0.2 * atr_h1 if up else -0.2 * atr_h1)
-    if zone_px is not None:
-        pts.append([t0 + 5 * 3600, zone_px])
-    trig_px = trigger if trigger is not None else (pts[-1][1] + (1.5 * atr_h1 if up else -1.5 * atr_h1))
-    pts.append([pts[-1][0] + 4 * 3600, trig_px + (0.3 * atr_h1 if up else -0.3 * atr_h1)])
-    if out["target"] and ((out["target"]["price"] > trig_px) if up else (out["target"]["price"] < trig_px)):
-        pts.append([pts[-1][0] + 10 * 3600, out["target"]["price"]])
-    if len(pts) >= 2:
-        out["scenario"] = [{"kind": "watch", "label": "ภาพที่รอ (ยังไม่เกิด)", "pts": pts}]
     return out
 
 
@@ -228,5 +223,79 @@ def chart_watch(ctx: Context, w: dict, now: float, events: list) -> dict:
                       "kind": z["kind"], "label": z["label"]})
     news = [{"t": e.t, "tier": e.tier, "ccy": e.currency, "name": e.name} for e in newsmod.events_for(events, ctx.ccys)
             if e.tier in (1, 2) and now - 86400 <= e.t <= now + 2 * 86400]
+    markers = []
+    if w.get("trigger_t") is not None:
+        markers.append({"t": w["trigger_t"], "pos": "above" if w["side"] == "long" else "below",
+                        "text": "Swing อ้างอิง BOS", "tip": w["trigger"]["text"]})
     return {"tfs": {"H1": candles(ctx.h1, 150), "H4": candles(ctx.h4, 150), "D1": candles(ctx.d1, 150)},
-            "levels": w["levels"], "boxes": boxes, "scenario": w["scenario"], "news": news, "markers": [], "vlines": []}
+            "levels": w["levels"], "boxes": boxes, "scenario": [], "news": news, "markers": markers, "vlines": []}
+
+
+def chart_wait_overlay(watch: dict, chart: dict, tf: str) -> dict:
+    """เส้นทางตามเงื่อนไขจากราคาจริง เวลาแนวนอนใช้จัดวางภาพเท่านั้น"""
+    bars = chart.get("tfs", {}).get(tf, [])
+    if not bars:
+        return {}
+    t, _, _, _, close = bars[-1]
+    step = H1 if tf == "H1" else H4
+    digits = watch.get("digits", 5)
+    overlay = {"scenario": [], "levels": [], "boxes": []}
+
+    def arrow(kind, label, detail, *points):
+        overlay["scenario"].append({"kind": kind, "label": label, "detail": detail,
+                                    "pts": [[t, close], *[[t + offset * step, price] for offset, price in points]]})
+
+    if not watch.get("side_ok"):
+        if watch.get("h4_bias") != "neutral" or watch.get("side") is not None:
+            return overlay
+        swings = {p["kind"]: p for p in watch.get("structure", [])}
+        if not {"high", "low"} <= swings.keys():
+            return overlay
+        high, low = swings["high"], swings["low"]
+        if high["price"] <= low["price"]:
+            return overlay
+        overlay["boxes"].append({"t1": min(high["t"], low["t"]), "t2": t + 17 * step,
+                                 "top": high["price"], "bottom": low["price"], "kind": "range",
+                                 "label": "กรอบ Swing H4"})
+        for point, kind, direction, confirmation in (
+            (high, "up", "เหนือ", "ยอดและฐานสูงขึ้น"),
+            (low, "down", "ใต้", "ยอดและฐานต่ำลง"),
+        ):
+            price = point["price"]
+            overlay["levels"].append({"price": price, "kind": kind,
+                                      "name": "ยอด H4" if kind == "up" else "ฐาน H4"})
+            if (close < price if kind == "up" else close > price):
+                arrow(kind, "ฝั่งขึ้น" if kind == "up" else "ฝั่งลง",
+                      f"รอราคา{direction} {_f(price, digits)} และ H4 ยืนยันว่า{confirmation}", (15, price))
+        return overlay
+
+    if tf == "H4" or watch.get("candidate") or watch.get("macro") == "conflict":
+        return overlay
+    up = watch.get("side") == "long"
+    zones = [z for z in watch.get("zones", []) if z["kind"] in ("zone", "fvg")]
+    trigger = (watch.get("trigger") or {}).get("price")
+    steps = {s["n"]: s["ok"] for s in watch.get("steps", [])}
+    broken = watch.get("leg_broken")
+    if broken is None:
+        zone = next((z for z in zones if z["kind"] == "zone"), None)
+        if zone and zone["t1"] >= bars[0][0]:
+            after = [b for b in bars if b[0] > zone["t1"]]
+            broken = (min((b[3] for b in after), default=close) <= zone["bottom"] if up
+                      else max((b[2] for b in after), default=close) >= zone["top"])
+    if zones and broken is False:
+        if not steps.get(2):
+            edges = [z["top" if up else "bottom"] for z in zones]
+            nearby = [p for p in edges if (p < close if up else p > close)]
+            if nearby:
+                price = min(nearby, key=lambda p: abs(p - close))
+                arrow("pullback", "A · รอเข้าโซน", f"รอแตะ {_f(price, digits)} แล้วดู H1 ปิดทะลุ Swing", (13, price))
+        elif trigger is not None and (close < trigger if up else close > trigger):
+            arrow("pullback", "A · รอ BOS",
+                  f"รอแท่ง H1 แรงปิด{'เหนือ' if up else 'ใต้'} {_f(trigger, digits)}", (13, trigger))
+    sweeps = [l["price"] for l in watch.get("levels", []) if l["kind"] == "sweep"
+              and (l["price"] < close if up else l["price"] > close)]
+    if sweeps:
+        price = min(sweeps, key=lambda p: abs(p - close))
+        arrow("sweep", "B · รอกวาด", f"รอทะลุ {_f(price, digits)} แล้วปิดกลับภายใน 2 แท่ง H1",
+              (9, price), (17, close))
+    return overlay
